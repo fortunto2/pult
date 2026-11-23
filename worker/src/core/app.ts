@@ -39,7 +39,7 @@ const HELP = `Pult: Claude Code from your phone, on your own subscription.
 Any message goes to Claude in the day's session. A reply to any bot message continues the session that message came from.
 /new [title]: a fresh session until midnight. /sessions: list and switch. /stop: interrupt the current turn (as a reply: that session).
 /open: open cards with buttons. /later: snoozed cards. /status: queue and usage-limit pause. /app: the Mini App. /appwrite on|off: let the app press card buttons.
-Voice notes, photos and files go to the session as files (up to 20 MB).`;
+Voice notes, photos, videos and files go to the session as files (up to 20 MB).`;
 
 /** Compares SHA-256 digests of both sides with no early exit, so neither the length nor a matching prefix shows in the timing. */
 export async function sameKey(given: string, want: string): Promise<boolean> {

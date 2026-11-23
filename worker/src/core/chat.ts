@@ -9,16 +9,18 @@ import { getSetting, pausedUntil, putSetting } from './settings.ts';
 export const MAX_FILE = 20 * 1024 * 1024;   // what the Bot API lets a bot download
 
 type TgMsg = { photo?: { file_id: string; file_size?: number }[]; document?: { file_id: string; file_size?: number; file_name?: string; mime_type?: string }; voice?: { file_id: string; file_size?: number; mime_type?: string };
-  audio?: { file_id: string; file_size?: number; file_name?: string; mime_type?: string }; video_note?: { file_id: string; file_size?: number }; video?: unknown };
+  audio?: { file_id: string; file_size?: number; file_name?: string; mime_type?: string }; video_note?: { file_id: string; file_size?: number }; video?: { file_id: string; file_size?: number; file_name?: string; mime_type?: string } };
 
-/** Photos, documents, voice and audio become file references; the worker never stores bytes. Video is out of scope (a note instead). */
+/** Photos, documents, voice, audio and video become file references; the worker never stores bytes (over 20 MB: refused by size). */
 export function filesOf(m: TgMsg): { files: QEvent['files']; unsupported: string[] } {
   const files: QEvent['files'] = [], unsupported: string[] = [];
   if (m.photo?.length) { const p = m.photo[m.photo.length - 1]; files.push({ file_id: p.file_id, kind: 'photo', size: p.file_size, name: 'photo.jpg', mime: 'image/jpeg' }); }
   if (m.document) files.push({ file_id: m.document.file_id, kind: 'document', size: m.document.file_size, name: m.document.file_name, mime: m.document.mime_type });
   if (m.voice) files.push({ file_id: m.voice.file_id, kind: 'voice', size: m.voice.file_size, name: 'voice.ogg', mime: m.voice.mime_type ?? 'audio/ogg' });
   if (m.audio) files.push({ file_id: m.audio.file_id, kind: 'audio', size: m.audio.file_size, name: m.audio.file_name, mime: m.audio.mime_type });
-  if (m.video || m.video_note) unsupported.push(t('kindVideo'));
+  // video was refused until 23.11.2026 («сделай чтоб видео поддерживались»): it goes as a file like the rest
+  if (m.video) files.push({ file_id: m.video.file_id, kind: 'video', size: m.video.file_size, name: m.video.file_name ?? 'video.mp4', mime: m.video.mime_type ?? 'video/mp4' });
+  if (m.video_note) files.push({ file_id: m.video_note.file_id, kind: 'video_note', size: m.video_note.file_size, name: 'video_note.mp4', mime: 'video/mp4' });
   return { files, unsupported };
 }
 

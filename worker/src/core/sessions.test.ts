@@ -59,11 +59,12 @@ test('/stop hits the replied-to session, else the current one', async () => {
   assert.equal(a.session.id.length, 12);
 });
 
-test('files: photos, documents and voice become references, video is declined, a file over 20 MB is refused with a line', async () => {
-  const f = filesOf({ photo: [{ file_id: 'small' }, { file_id: 'big', file_size: 10 }], voice: { file_id: 'v', file_size: 5 }, video: {} });
-  assert.deepEqual(f.files.map(x => x.kind), ['photo', 'voice']);
+test('files: photos, documents, voice and video become references, a file over 20 MB is refused with a line', async () => {
+  const f = filesOf({ photo: [{ file_id: 'small' }, { file_id: 'big', file_size: 10 }], voice: { file_id: 'v', file_size: 5 }, video: { file_id: 'vid', file_size: 7 }, video_note: { file_id: 'circle' } });
+  assert.deepEqual(f.files.map(x => x.kind), ['photo', 'voice', 'video', 'video_note']);
   assert.equal(f.files[0].file_id, 'big', 'the largest photo size');
-  assert.deepEqual(f.unsupported, ['video']);
+  assert.deepEqual(f.files.slice(2).map(x => [x.file_id, x.name, x.mime]), [['vid', 'video.mp4', 'video/mp4'], ['circle', 'video_note.mp4', 'video/mp4']]);
+  assert.deepEqual(f.unsupported, []);
   const db = makeDb();
   const o = await inbound({ DB: db }, { userId: U, messageId: 3, text: '', files: [{ file_id: 'x', kind: 'document', size: MAX_FILE + 1, name: 'huge.bin' }] }, T, TZ);
   assert.equal(o.eventId, null);
