@@ -9,7 +9,8 @@ import { getSetting, pausedUntil, putSetting } from './settings.ts';
 export const MAX_FILE = 20 * 1024 * 1024;   // what the Bot API lets a bot download
 
 type TgMsg = { photo?: { file_id: string; file_size?: number }[]; document?: { file_id: string; file_size?: number; file_name?: string; mime_type?: string }; voice?: { file_id: string; file_size?: number; mime_type?: string };
-  audio?: { file_id: string; file_size?: number; file_name?: string; mime_type?: string }; video_note?: { file_id: string; file_size?: number }; video?: { file_id: string; file_size?: number; file_name?: string; mime_type?: string } };
+  audio?: { file_id: string; file_size?: number; file_name?: string; mime_type?: string }; video_note?: { file_id: string; file_size?: number; thumbnail?: Thumb }; video?: { file_id: string; file_size?: number; file_name?: string; mime_type?: string; thumbnail?: Thumb } };
+type Thumb = { file_id: string; file_size?: number };
 
 /** Photos, documents, voice, audio and video become file references; the worker never stores bytes (over 20 MB: refused by size). */
 export function filesOf(m: TgMsg): { files: QEvent['files']; unsupported: string[] } {
@@ -21,6 +22,10 @@ export function filesOf(m: TgMsg): { files: QEvent['files']; unsupported: string
   // video was refused until 23.11.2026 («сделай чтоб видео поддерживались»): it goes as a file like the rest
   if (m.video) files.push({ file_id: m.video.file_id, kind: 'video', size: m.video.file_size, name: m.video.file_name ?? 'video.mp4', mime: m.video.mime_type ?? 'video/mp4' });
   if (m.video_note) files.push({ file_id: m.video_note.file_id, kind: 'video_note', size: m.video_note.file_size, name: 'video_note.mp4', mime: 'video/mp4' });
+  // a video the bot cannot download (over 20 MB) still sends its preview frame, so the session sees something («можно брать просто превью»)
+  for (const v of [m.video, m.video_note]) {
+    if (v && (v.file_size ?? 0) > MAX_FILE && v.thumbnail) files.push({ file_id: v.thumbnail.file_id, kind: 'video_preview', size: v.thumbnail.file_size, name: 'video_preview.jpg', mime: 'image/jpeg' });
+  }
   return { files, unsupported };
 }
 

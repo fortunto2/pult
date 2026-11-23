@@ -65,6 +65,10 @@ test('files: photos, documents, voice and video become references, a file over 2
   assert.equal(f.files[0].file_id, 'big', 'the largest photo size');
   assert.deepEqual(f.files.slice(2).map(x => [x.file_id, x.name, x.mime]), [['vid', 'video.mp4', 'video/mp4'], ['circle', 'video_note.mp4', 'video/mp4']]);
   assert.deepEqual(f.unsupported, []);
+  // over 20 MB: the video itself is refused later by size, its preview frame still goes
+  const big = filesOf({ video: { file_id: 'huge', file_size: MAX_FILE + 1, thumbnail: { file_id: 'th', file_size: 9 } } });
+  assert.deepEqual(big.files.map(x => [x.kind, x.file_id]), [['video', 'huge'], ['video_preview', 'th']]);
+  assert.deepEqual(filesOf({ video: { file_id: 'ok', file_size: 5, thumbnail: { file_id: 'th' } } }).files.map(x => x.kind), ['video'], 'a small video needs no preview');
   const db = makeDb();
   const o = await inbound({ DB: db }, { userId: U, messageId: 3, text: '', files: [{ file_id: 'x', kind: 'document', size: MAX_FILE + 1, name: 'huge.bin' }] }, T, TZ);
   assert.equal(o.eventId, null);
