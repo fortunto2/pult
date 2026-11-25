@@ -324,6 +324,27 @@ TRANSCRIBE_CAP_S = 90   # a cold start with a model download can take over a min
 class NoTranscript(Exception):
     """A voice note could not be turned into text within the cap: the run ends at once with one line, the model never sees the audio path."""
 
+    def __init__(self, path: str, silent: bool = False):
+        super().__init__(path)
+        self.silent = silent
+
+
+SILENCE_DB = -60.0   # 25.11.2026: a 9.5 s note read -91 dB peak (the phone's mic recorded nothing); speech peaks above -30
+
+
+def silent(audio: str) -> bool:
+    """True when the recording's loudest sample is below SILENCE_DB: the mic captured nothing, so transcribing is pointless and the owner should hear why.
+    Any ffmpeg failure is False (fall through to the transcriber, never claim silence without a measurement)."""
+    try:
+        p = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", audio, "-af", "volumedetect", "-f", "null", "-"],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    m = re.search(r"max_volume:\s*(-?[\d.]+|-inf) dB", p.stderr)
+    if not m:
+        return False
+    return m.group(1) == "-inf" or float(m.group(1)) <= SILENCE_DB
+
 
 def transcribe(cfg: Cfg, wf: dict, audio: str) -> str | None:
     """Voice -> text with the configured transcriber (Mac: mlx-whisper via solo:transcribe). None when it fails; the audio path still goes in."""
@@ -374,6 +395,8 @@ def build_prompt(cfg: Cfg, ev: dict, saved: list[dict], wf: dict, prog: Progress
         if f["kind"] in ("voice", "audio"):
             if prog:
                 prog.show(tr("run.transcribing"), force=True)   # the first run of a day can spend minutes loading the model; the owner must see something
+            if silent(f["path"]):
+                raise NoTranscript(f["path"], silent=True)
             t = transcribe(cfg, wf, f["path"])
             if not t:
                 raise NoTranscript(f["path"])
@@ -567,7 +590,7 @@ def claude_action(ev: dict, ctx: Ctx) -> ActionResult | None:
     except NoTranscript as e:   # fail fast: one line to the owner, no model run
         print(f"event {ev['id']}: transcription failed or passed the cap, no model run ({Path(str(e)).name})", file=sys.stderr)
         prog.clear()
-        return ActionResult(status="done", say=tr("run.no_transcript"), loud=True)
+        return ActionResult(status="done", say=tr("run.silent_voice" if e.silent else "run.no_transcript"), loud=True)
     resume = None if draft else sess.get("claude_session_id")   # a draft job never resumes (nor leaves) the chat session
     return claude_turn(ctx, prompt, resume=resume, store_id=not draft, prog=prog, refused=refused)
 

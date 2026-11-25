@@ -542,3 +542,23 @@ def test_an_unchanged_draft_is_sent_again_every_keepalive_so_the_30_second_previ
     run([init(), text_block("Same words all along."), {"sleep": 1.3}, result("done")])
     same = [x for x in drafts(w) if x["text"] == "Same words all along."]
     assert len(same) >= 3                                                              # the one text, sent again about every 0.3 s while nothing changed
+
+
+def test_silence_is_detected_by_measurement_and_speech_is_not(tmp_path):
+    """25.11.2026: a 9.5 s note at -91 dB got the generic «could not transcribe» after 84 s of model load. Silence now has its own answer, measured, not guessed."""
+    quiet, tone, junk = tmp_path / "q.ogg", tmp_path / "t.ogg", tmp_path / "j.ogg"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "2", "-c:a", "libopus", str(quiet)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=2", "-c:a", "libopus", str(tone)], check=True)
+    junk.write_bytes(b"not audio")
+    assert sr.silent(str(quiet)) is True
+    assert sr.silent(str(tone)) is False
+    assert sr.silent(str(junk)) is False, "an unreadable file is never called silent"
+
+
+def test_a_silent_voice_note_answers_silence_without_transcribing(env, monkeypatch):
+    w, run, _ = env
+    w.files["v1"] = b"OGG"
+    monkeypatch.setattr(sr, "silent", lambda path: True)
+    monkeypatch.setattr(sr, "transcribe", lambda *a, **k: (_ for _ in ()).throw(AssertionError("transcriber must not run on silence")))
+    run([init(), result("never")], event={"files": [{"file_id": "v1", "kind": "voice", "name": "voice.ogg"}]})
+    assert any("microphone recorded nothing" in (s.get("text") or "") for s in w.says())
