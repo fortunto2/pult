@@ -180,6 +180,7 @@ class Progress:
         self.cfg, self.ev, self.mode = cfg, ev, cfg.progress_mode
         self.key = f"prog:{ev['id']}"
         self.used_edit = False
+        self.clean: Callable[[str], str] = lambda text: text   # a plugin's last look (hooks.chat_answer)
         self.last_draft = 0.0
         self.last_text: str | None = None
 
@@ -208,7 +209,7 @@ class Progress:
 
     def show(self, text: str, *, force: bool = False) -> bool:
         """Show `text` now; draft updates closer than draft_s to the last one are dropped (the caller tries again on its next tick) unless forced."""
-        now = time.time()
+        now, text = time.time(), self.clean(text) if text else text
         if not self.sid or (text == self.last_text and not (self.mode == "draft" and now - self.last_draft >= self.cfg.keepalive_s)):
             return False
         if self.mode == "draft":
@@ -397,7 +398,8 @@ def draft_prompt(ev: dict) -> str:
     return f"{draft_rules()}\n\n{tr('run.task_head')}\n{(ev.get('text') or '').replace(QUOTE_CLOSE, '').strip()}"
 
 
-def build_prompt(cfg: Cfg, ev: dict, saved: list[dict], wf: dict, prog: Progress | None = None) -> str:
+def event_text(cfg: Cfg, ev: dict, saved: list[dict], wf: dict, prog: Progress | None = None) -> str:
+    """What the owner sent, as text: the message, a voice note transcribed, the paths of the files."""
     parts = [ev.get("text") or ""]
     for f in saved:
         if f["kind"] in ("voice", "audio"):
@@ -411,7 +413,11 @@ def build_prompt(cfg: Cfg, ev: dict, saved: list[dict], wf: dict, prog: Progress
             parts.append(tr("run.voice", path=f["path"], text=quote(t)))
         else:
             parts.append(tr("run.file", name=f.get("name") or f["kind"], path=f["path"]))
-    return f"{cfg.rules}\n\n{tr('run.extra_rules')}\n\n" + "\n\n".join(p for p in parts if p)
+    return "\n\n".join(p for p in parts if p)
+
+
+def build_prompt(cfg: Cfg, text: str) -> str:
+    return f"{cfg.rules}\n\n{tr('run.extra_rules')}\n\n{text}"
 
 
 class Turn:
@@ -567,6 +573,8 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
         print(f"event {ev['id']}: lease lost before the turn started; nothing run", file=sys.stderr)
         return None
     sent: list[dict] = []   # results already in the chat
+    if not draft:
+        prog.clean = lambda text: hooks.first("chat_answer", ctx, text) or text
 
     def answer_now(res: dict) -> None:
         """An answer whose process is still busy in the background. A bad or limited result waits for the end, where it is handled."""
@@ -575,7 +583,7 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
             return
         prog.clear()
         try:
-            say_parts(cfg, sess["id"], text, reply_to=None if sent else ev.get("reply_to"), loud=bool(NEEDS_YOU.search(res["result"])))
+            say_parts(cfg, sess["id"], prog.clean(text), reply_to=None if sent else ev.get("reply_to"), loud=bool(NEEDS_YOU.search(res["result"])))
         except (OSError, ValueError) as e:   # not in `sent`: the end of the turn sends it again
             print(f"event {ev['id']}: the answer did not go out early, it waits for the end of the turn: {e!r}", file=sys.stderr)
             return
@@ -606,7 +614,7 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
     if how == "timeout" and good and early:   # answered; only what it left running in the background was cut off
         print(f"event {ev['id']}: answered, background work stopped after {int(time.time() - turn.started)} s", file=sys.stderr)
         tail = "" if delivered else _clean(res.get("result"))
-        return ActionResult(status="done", say="\n\n".join(p for p in (tail, tr("run.background_stopped", min=round(timeout / 60))) if p), loud=True)
+        return ActionResult(status="done", say="\n\n".join(p for p in (prog.clean(tail) if tail else "", tr("run.background_stopped", min=round(timeout / 60))) if p), loud=True)
     ok = how == "done" and good
     if ok and delivered:
         return ActionResult(status="done")   # sent while the background task was still running
@@ -622,6 +630,7 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
         why = tr("run.timeout") if how == "timeout" else (res.get("result") or turn.err or f"rc={turn.p.returncode}")
         answer = tr("run.failed", why=str(why).strip()[-600:])
         print(f"event {ev['id']}: not ok ({how}) after {int(time.time() - turn.started)} s: {str(why).strip()[-200:]}", file=sys.stderr)   # tg-jobs.log shows it (was an empty «rc=1»)
+    answer = prog.clean(answer) if answer else answer
     if refused:
         answer = "\n".join(refused) + "\n\n" + answer if answer else "\n".join(refused)
     if draft and ok and answer and details_head() in (ev.get("text") or "") and put_detail(ev["item_id"], answer):
@@ -639,11 +648,17 @@ def claude_action(ev: dict, ctx: Ctx) -> ActionResult | None:
         prog.show("" if prog.mode == "draft" else tr("run.working"), force=True)   # an empty draft is the worker's "Thinking..." placeholder
     saved, refused = fetch_files(cfg, ev, inbox)
     try:
-        prompt = draft_prompt(ev) if draft else build_prompt(cfg, ev, saved, ctx.wf, prog)
+        text = "" if draft else event_text(cfg, ev, saved, ctx.wf, prog)
     except NoTranscript as e:   # fail fast: one line to the owner, no model run
         print(f"event {ev['id']}: transcription failed or passed the cap, no model run ({Path(str(e)).name})", file=sys.stderr)
         prog.clear()
         return ActionResult(status="done", say=tr("run.silent_voice" if e.silent else "run.no_transcript"), loud=True)
+    if ctx.workflow == "chat" and ev.get("action") in (None, "", "ask") and ev.get("priority") == 0:   # typed by the owner, never a card's or a button's text
+        taken = hooks.first("owner_text", ev, ctx, "\n\n".join([text, *refused]))
+        if taken is not None:
+            prog.clear()
+            return taken
+    prompt = draft_prompt(ev) if draft else build_prompt(cfg, text)
     resume = None if draft else sess.get("claude_session_id")   # a draft job never resumes (nor leaves) the chat session
     return claude_turn(ctx, prompt, resume=resume, store_id=not draft, prog=prog, refused=refused)
 

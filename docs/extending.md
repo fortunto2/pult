@@ -130,6 +130,8 @@ without forking the scripts:
 |---|---|---|
 | `wall() -> list[re.Pattern]` | `bot-say`, `bot-item` | patterns an outgoing line or item must not match (added to `PULT_DENY_FILE`); raise `pult.paths.DenyFileMissing` when it cannot be loaded and every script refuses to send |
 | `strings() -> dict` | everything the owner reads | replaces any key of `pult.i18n.DEFAULTS` (a translation, other wording); the worker has the same table |
+| `owner_text(ev, ctx, text) -> ActionResult \| None` | `session-run` | the owner's own typed message (voice as text, files listed) before Claude runs: a result means the plugin delivered it, `None` lets the turn run; it may set `ctx.sess["claude_session_id"]` and `ctx.cwd` first |
+| `chat_answer(ctx, text) -> str \| None` | `session-run` | the last look at what a chat turn says to the owner, answer and live line; `None` keeps the text |
 | `agent_rules()`, `draft_rules()` | `session-run` | appended to the fixed rules of a chat turn and of a restricted read-and-draft job |
 | `item_args(cmd, parser)` | `bot-item decision/card/put` | extra flags |
 | `item_gate(cmd, args, body)` | `bot-item` | `("skip", line)` prints and writes nothing, `("refuse", text)` exits |

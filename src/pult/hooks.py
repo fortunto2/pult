@@ -6,6 +6,12 @@
     def tz_label(tz: str) -> str | None        a short name for a zone in note headers ("CET" for Europe/Berlin); None keeps the city
     def placeholders() -> dict[str, str]      extra {NAME} placeholders for workflows and rules ({BOT}, {CRM}); {PULT} and {WORK} are built in
     def agent_rules() -> str                   appended to the packaged agent rules a chat turn starts with
+    def owner_text(ev: dict, ctx: Ctx, text: str) -> ActionResult | None
+                                               the owner's own typed message (voice already text, files saved and listed), before Claude runs.
+                                               An ActionResult: the plugin took it (say, into a chat that is open), no turn is run. None: the turn runs;
+                                               the plugin may first set ctx.sess["claude_session_id"] and ctx.cwd to choose which conversation continues
+    def chat_answer(ctx: Ctx, text: str) -> str | None
+                                               the last look at what a chat turn says to the owner (answer and live line); None keeps the text
     def draft_rules() -> str                   appended to the rules of a restricted read-and-draft job
     def item_args(cmd: str, parser) -> None    add flags to one `bot-item` subcommand (decision, card, put)
     def item_gate(cmd: str, args, body: str) -> tuple[str, str] | None

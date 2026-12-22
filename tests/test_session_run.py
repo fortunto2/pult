@@ -153,6 +153,29 @@ def test_a_timeout_after_the_answer_keeps_the_answer_and_says_the_background_wor
     assert w.acks() == [{"status": "done"}]
 
 
+def test_a_plugin_may_take_the_owners_text_or_choose_the_conversation_but_never_sees_a_card_job(env, monkeypatch):
+    w, run, tmp = env
+    seen = []
+
+    def owner_text(ev, ctx, text):
+        seen.append(text)
+        if text == "to the open chat":
+            return sr.ActionResult(status="done")
+        ctx.sess["claude_session_id"] = "other-sid"
+        return None
+
+    first = sr.hooks.first
+    monkeypatch.setattr(sr.hooks, "first", lambda name, *a: owner_text(*a) if name == "owner_text" else first(name, *a))
+    assert run([init(), result("no")], event={"text": "to the open chat"}) == 0
+    assert not (tmp / "argv.json").exists() and w.says() == [] and w.acks() == [{"status": "done"}]
+    assert run([init(), result("ok")]) == 0
+    argv = json.loads((tmp / "argv.json").read_text())
+    assert argv[argv.index("--resume") + 1] == "other-sid"
+    run([init(), result("ok")], event={"item_id": "gmail:x", "text": "a card"})
+    run([init(), result("ok")], event={"action": "reply", "priority": 1, "text": "a button"})
+    assert seen == ["to the open chat", "what is new?"]
+
+
 def test_a_timeout_with_no_answer_is_still_a_failure(env):
     w, run, tmp = env
     wf = json.loads((tmp / "wf.json").read_text())
