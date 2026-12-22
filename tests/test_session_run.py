@@ -128,6 +128,40 @@ def test_one_event_one_turn_new_session_stores_the_id_and_answers_silently_as_a_
     assert all(c[2].get("lease_id") == "L7" for c in w.calls if c[1].endswith("/beat"))
 
 
+def test_an_answer_goes_out_while_a_background_task_keeps_the_process_alive(env, monkeypatch):
+    w, run, _ = env
+    monkeypatch.setattr(sr, "ANSWER_GRACE_S", 0.2)
+    assert run([init(), result("Started."), {"sleep": 1.0}, result("Ended.")]) == 0
+    says = w.says()
+    assert [s["text"] for s in says] == ["Started.", "Ended."]                      # each answer once
+    assert says[0]["reply_to"] == 55
+    said_at = next(i for i, c in enumerate(w.calls) if c[2].get("text") == "Started.")
+    assert any(c[1].endswith("/beat") for c in w.calls[said_at:])                     # sent during the turn, not at its end
+    assert w.acks() == [{"status": "done"}]
+
+
+@pytest.mark.parametrize("grace", [0.1, 99])
+def test_a_timeout_after_the_answer_keeps_the_answer_and_says_the_background_work_was_cut(env, monkeypatch, grace):
+    w, run, tmp = env
+    monkeypatch.setattr(sr, "ANSWER_GRACE_S", grace)
+    wf = json.loads((tmp / "wf.json").read_text())
+    wf["workflows"]["chat"]["timeout_s"] = 1
+    (tmp / "wf.json").write_text(json.dumps(wf))
+    assert run([init(), result("The film is on its way."), {"sleep": 20}]) == 0
+    text = "\n".join(s["text"] for s in w.says())
+    assert text.count("The film is on its way.") == 1 and "stopped" in text and "Failed" not in text
+    assert w.acks() == [{"status": "done"}]
+
+
+def test_a_timeout_with_no_answer_is_still_a_failure(env):
+    w, run, tmp = env
+    wf = json.loads((tmp / "wf.json").read_text())
+    wf["workflows"]["chat"]["timeout_s"] = 1
+    (tmp / "wf.json").write_text(json.dumps(wf))
+    assert run([init(), tool("Bash", command="make all"), {"sleep": 20}]) == 1
+    assert "timeout" in w.says()[-1]["text"] and w.acks() == [{"status": "failed"}]
+
+
 def test_resume_uses_the_stored_id_and_a_session_of_another_user_is_refused_before_claude_runs(env):
     w, run, tmp = env
     assert run([init(), result("ok")], session={"claude_session_id": "old-sid"}) == 0

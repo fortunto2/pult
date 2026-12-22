@@ -2,6 +2,10 @@
 
 Semantic versions. A core change is made here first; a private layer bumps its submodule to the tag. The extension API (`worker/src/lib.ts`, `pult.actions`, `pult.plugins`) follows semver: a breaking change to a hook is a major version. Anything under `worker/src/core/` that `lib.ts` does not export is internal and may change in a minor release.
 
+## Unreleased
+
+- An answer no longer waits for background work. `claude -p` prints its result and stays alive while a background task runs; `session-run` waited for the process, so at the workflow's `timeout_s` it threw a finished answer away and reported a timeout. Now a result goes to the chat 3 s after it appears if the process is still running, later results follow as their own messages, and a timeout after an answer is `done` plus one line saying the background work was stopped (`run.background_stopped`). A turn with no answer still fails as before.
+
 ## 0.7.0 (2026-11-19)
 
 - A rejected-ack incident (`incident:ack:<event id>`) expires itself on the hourly tick once that event is `done`: the card has no cause left. `lib.ts` exports `applyExpire` so an extension can settle its own notices the same way.

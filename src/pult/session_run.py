@@ -29,6 +29,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -249,6 +250,13 @@ def split(text: str, n: int = MAX_MSG) -> list[str]:
     return parts or [""]
 
 
+def say_parts(cfg: Cfg, sid: str, text: str, *, reply_to: int | None, loud: bool) -> None:
+    """One answer as messages: the first is the reply, only the last may ring."""
+    parts = split(text)
+    for n, part in enumerate(parts):
+        say(cfg, sid, part, reply_to=reply_to if n == 0 else None, loud=loud and n == len(parts) - 1)
+
+
 def limit_until(text: str, now: datetime | None = None) -> int:
     """'resets Nov 18 at 7pm (Europe/Berlin)' or 'resets 7pm (...)' -> epoch seconds (+1 min), at most 6 h ahead (a misread date must not park the queue for days); unreadable -> 30 min from now."""
     from pult import usage_limit as UL
@@ -411,6 +419,8 @@ class Turn:
 
     def __init__(self, cfg: Cfg, argv: list[str], cwd: str):
         self.sid_seen, self.result, self.doing, self.started, self.lines, self.err = None, None, None, time.time(), [], ""
+        self.result_at = 0.0
+        self.offered: dict | None = None   # the last result handed to on_answer while the process was still running
         self.text = ""   # what the assistant has said so far (stream-json assistant text blocks), for the draft
         self.p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         threading.Thread(target=self._read, daemon=True).start()
@@ -429,7 +439,9 @@ class Turn:
                 if chunk := assistant_text(ev):
                     self.text = f"{self.text}\n\n{chunk}" if self.text else chunk
             if ev.get("type") == "result":
+                self.result_at = time.time()   # before the result: the main loop reads both
                 self.result = ev
+                self.text, self.doing = "", None   # said; a live line after this shows only what comes next
 
     def stop(self):
         try:
@@ -446,8 +458,15 @@ class Turn:
             pass
 
 
-def run_turn(cfg: Cfg, ev: dict, sess: dict, argv: list[str], cwd: str, timeout_s: float, store_id: bool = True, prog: Progress | None = None) -> tuple[Turn, str]:
-    """Run until it ends; returns (turn, how) with how in done|stopped|timeout. Heartbeat and progress happen here."""
+ANSWER_GRACE_S = 3   # a normal turn exits well inside this, so its answer still takes the one path at the end
+
+
+def run_turn(cfg: Cfg, ev: dict, sess: dict, argv: list[str], cwd: str, timeout_s: float, store_id: bool = True, prog: Progress | None = None,
+             on_answer: Callable[[dict], None] | None = None) -> tuple[Turn, str]:
+    """Run until it ends; returns (turn, how) with how in done|stopped|timeout. Heartbeat and progress happen here.
+
+    `claude -p` prints its result and then stays alive while a background task runs, so the end of the process is not the end of the answer:
+    a result older than ANSWER_GRACE_S goes to `on_answer` at once (each result once)."""
     t = Turn(cfg, argv, cwd)
     prog = prog or Progress(cfg, ev)
     last_beat = last_prog = time.time()
@@ -463,6 +482,10 @@ def run_turn(cfg: Cfg, ev: dict, sess: dict, argv: list[str], cwd: str, timeout_
                 stored = True
             except (OSError, ValueError):
                 store_at = now + cfg.heartbeat_s
+        res = t.result
+        if on_answer and res is not None and res is not t.offered and now - t.result_at >= ANSWER_GRACE_S:
+            t.offered = res
+            on_answer(res)
         if now - t.started > timeout_s:
             t.stop()
             return t, "timeout"
@@ -530,6 +553,11 @@ def _command(cfg: Cfg, wf: dict, draft: bool, text: str, resume: str | None) -> 
     return argv + (["--resume", resume] if resume else [])
 
 
+def _clean(answer: object) -> str:
+    """The answer without the marker lines that are for the runner."""
+    return ITEM_DONE.sub("", NEEDS_YOU.sub("", str(answer or ""))).strip()
+
+
 def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, prog: Progress, refused: list[str] | None = None) -> ActionResult | None:
     """One Claude turn for this event, and what it means: the answer, the usage-limit requeue, a stop, a failure. None = the lease is lost, say nothing."""
     cfg, ev, sess, wf, cwd = ctx.cfg, ctx.ev, ctx.sess, ctx.wf, ctx.cwd
@@ -538,10 +566,27 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
     if LEASE["lost"]:
         print(f"event {ev['id']}: lease lost before the turn started; nothing run", file=sys.stderr)
         return None
-    turn, how = run_turn(cfg, ev, sess, _command(cfg, wf, draft, prompt, resume), cwd, timeout, store_id=store_id, prog=prog)
+    sent: list[dict] = []   # results already in the chat
+
+    def answer_now(res: dict) -> None:
+        """An answer whose process is still busy in the background. A bad or limited result waits for the end, where it is handled."""
+        text = _clean(res.get("result"))
+        if res.get("is_error") or LIMIT.search(json.dumps(res)) or not text:
+            return
+        prog.clear()
+        try:
+            say_parts(cfg, sess["id"], text, reply_to=None if sent else ev.get("reply_to"), loud=bool(NEEDS_YOU.search(res["result"])))
+        except (OSError, ValueError) as e:   # not in `sent`: the end of the turn sends it again
+            print(f"event {ev['id']}: the answer did not go out early, it waits for the end of the turn: {e!r}", file=sys.stderr)
+            return
+        sent.append(res)
+
+    # only the owner's chat: a card job answers into its card, an extension's run_claude reads the answer itself
+    early = answer_now if store_id and not draft else None
+    turn, how = run_turn(cfg, ev, sess, _command(cfg, wf, draft, prompt, resume), cwd, timeout, store_id=store_id, prog=prog, on_answer=early)
     if how == "done" and resume and (turn.result is None or turn.result.get("is_error")) and not LIMIT.search(json.dumps(turn.result or {}) + turn.err) and time.time() - turn.started < 120:
         # a resume that fails (the session is gone after Claude Code's 30 days): start fresh, saying so
-        turn, how = run_turn(cfg, ev, sess, _command(cfg, wf, draft, f"{tr('run.no_context')}\n\n{prompt}", None), cwd, timeout, store_id=store_id, prog=prog)
+        turn, how = run_turn(cfg, ev, sess, _command(cfg, wf, draft, f"{tr('run.no_context')}\n\n{prompt}", None), cwd, timeout, store_id=store_id, prog=prog, on_answer=early)
     prog.clear()
     if how == "lost":
         print(f"event {ev['id']}: lease lost during the turn; the turn was stopped, no answer, no ack (another runner owns the event now)", file=sys.stderr)
@@ -556,7 +601,15 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
         (cfg.state / "limit-until").write_text(f"{until}\n")
         call(cfg, "POST", "/pause", {"until": until})
         return ActionResult(status="requeue")   # the worker has told the owner once; the message runs after the reset
-    ok = how == "done" and bool(res) and not res.get("is_error")
+    delivered = any(r is turn.result for r in sent)
+    good = bool(res) and not res.get("is_error")
+    if how == "timeout" and good and early:   # answered; only what it left running in the background was cut off
+        print(f"event {ev['id']}: answered, background work stopped after {int(time.time() - turn.started)} s", file=sys.stderr)
+        tail = "" if delivered else _clean(res.get("result"))
+        return ActionResult(status="done", say="\n\n".join(p for p in (tail, tr("run.background_stopped", min=round(timeout / 60))) if p), loud=True)
+    ok = how == "done" and good
+    if ok and delivered:
+        return ActionResult(status="done")   # sent while the background task was still running
     answer = str(res.get("result") or "").strip() if ok else ""
     item_result = None
     if ev.get("item_id") and ok:
@@ -564,7 +617,7 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
     elif ev.get("item_id"):
         item_result = "reopen"
     loud = bool(NEEDS_YOU.search(answer)) or not ok
-    answer = ITEM_DONE.sub("", NEEDS_YOU.sub("", answer)).strip()
+    answer = _clean(answer)
     if not ok:
         why = tr("run.timeout") if how == "timeout" else (res.get("result") or turn.err or f"rc={turn.p.returncode}")
         answer = tr("run.failed", why=str(why).strip()[-600:])
@@ -647,9 +700,8 @@ def main_event(cfg: Cfg, ev: dict, registry: Registry | None = None) -> int:
     if res is None or res.lost:   # the lease is gone: another runner owns the event, so no answer and no ack from here
         return 4
     reply = ev.get("reply_to")
-    parts = split(res.say) if res.say else []
-    for n, part in enumerate(parts):
-        say(cfg, sid, part, reply_to=reply if n == 0 else None, loud=res.loud and n == len(parts) - 1)
+    if res.say:
+        say_parts(cfg, sid, res.say, reply_to=reply, loud=res.loud)
     kw = {"item_result": res.item_result} if res.item_result and action.item_result else {}
     ack(res.status, **kw)
     return res.exit_code if res.exit_code is not None else (1 if res.status == "failed" else 0)
