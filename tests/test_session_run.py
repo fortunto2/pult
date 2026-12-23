@@ -260,6 +260,33 @@ def test_usage_limit_writes_limit_until_tells_the_worker_and_requeues(env):
     assert ("POST", "/pause", {"until": until}) in w.calls and w.acks() == [{"status": "requeue"}] and w.says() == []
 
 
+@pytest.mark.parametrize("answer", ["The mail says: you've hit your CI spending limit.", "Their plan: usage limit reached, so the build stopped."])
+def test_an_answer_that_quotes_a_limit_is_an_answer(env, answer):
+    w, run, tmp = env
+    run([init(), result(answer)])
+    assert not (tmp / "state/limit-until").exists()
+    assert not [c for c in w.calls if c[1] == "/pause"]
+    assert w.says()[-1]["text"] == answer and w.acks() == [{"status": "done"}]
+
+
+def test_the_older_wording_of_the_limit_is_read_too(env):
+    w, run, tmp = env
+    run([init(), result("5-hour limit reached ∙ resets 7pm (Europe/Berlin)", error=True)])
+    assert (tmp / "state/limit-until").exists() and w.acks() == [{"status": "requeue"}] and w.says() == []
+
+
+@pytest.mark.parametrize("res, err, is_limit", [
+    ({}, "You've hit your session limit", True),                                              # no result at all: stderr is all there is
+    ({"is_error": True, "result": "You've hit your session limit"}, "", True),
+    ({"is_error": True, "result": "No conversation found"}, "", False),
+    ({"is_error": False, "result": "You've hit your CI limit"}, "", False),
+    ({"is_error": False, "result": "Done"}, "warning: you've hit your registry pull limit", False),   # noise on stderr beside a good answer
+    ({"is_error": True, "result": None}, "", False),
+])
+def test_only_a_failed_run_can_be_a_usage_limit(res, err, is_limit):
+    assert sr.limited(res, err) is is_limit
+
+
 def test_limit_time_parsing(env):
     from datetime import datetime
     from zoneinfo import ZoneInfo

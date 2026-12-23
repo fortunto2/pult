@@ -41,7 +41,6 @@ from pult.i18n import t as tr
 UA = cfgmod.UA
 NEEDS_YOU = re.compile(r"^\s*NEEDS_YOU\s*$", re.M)
 ITEM_DONE = re.compile(r"^\s*ITEM-DONE\s*$", re.M)
-LIMIT = re.compile(r"hit your .*limit", re.I)
 MAX_MSG = 3800
 # Jobs that carry an item_id (card button, «More», reply to a card) run in the restricted `draft` workflow: tool rules, a fresh Claude session, quoted data.
 def draft_rules() -> str:
@@ -265,6 +264,13 @@ def limit_until(text: str, now: datetime | None = None) -> int:
     if not UL.RESET.search(text):
         return int(time.time()) + UL.FALLBACK_S
     return UL.parse_reset(text, now.timestamp() if now else None)
+
+
+def limited(res: dict, err: str) -> bool:
+    """Did this run end on the Claude usage limit? Only a failed run can: a good answer may quote somebody's «hit your limit», and requeueing that one paused the bot and ran the turn again, without end."""
+    from pult import usage_limit as UL
+
+    return (not res or bool(res.get("is_error"))) and UL.is_limit(f"{res.get('result') or ''}\n{err}")
 
 
 def describe(ev: dict) -> str | None:
@@ -577,9 +583,9 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
         prog.clean = lambda text: hooks.first("chat_answer", ctx, text) or text
 
     def answer_now(res: dict) -> None:
-        """An answer whose process is still busy in the background. A bad or limited result waits for the end, where it is handled."""
+        """An answer whose process is still busy in the background. A bad result (the usage limit is one) waits for the end, where it is handled."""
         text = _clean(res.get("result"))
-        if res.get("is_error") or LIMIT.search(json.dumps(res)) or not text:
+        if res.get("is_error") or not text:
             return
         prog.clear()
         try:
@@ -592,7 +598,7 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
     # only the owner's chat: a card job answers into its card, an extension's run_claude reads the answer itself
     early = answer_now if store_id and not draft else None
     turn, how = run_turn(cfg, ev, sess, _command(cfg, wf, draft, prompt, resume), cwd, timeout, store_id=store_id, prog=prog, on_answer=early)
-    if how == "done" and resume and (turn.result is None or turn.result.get("is_error")) and not LIMIT.search(json.dumps(turn.result or {}) + turn.err) and time.time() - turn.started < 120:
+    if how == "done" and resume and (turn.result is None or turn.result.get("is_error")) and not limited(turn.result or {}, turn.err) and time.time() - turn.started < 120:
         # a resume that fails (the session is gone after Claude Code's 30 days): start fresh, saying so
         turn, how = run_turn(cfg, ev, sess, _command(cfg, wf, draft, f"{tr('run.no_context')}\n\n{prompt}", None), cwd, timeout, store_id=store_id, prog=prog, on_answer=early)
     prog.clear()
@@ -602,9 +608,8 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
     if how == "stopped":
         return ActionResult(status="stopped", say=tr("run.stopped"))
     res = turn.result or {}
-    blob = json.dumps(res, ensure_ascii=False) + turn.err
-    if LIMIT.search(blob):
-        until = limit_until(res.get("result", "") + turn.err)
+    if limited(res, turn.err):
+        until = limit_until(f"{res.get('result') or ''}\n{turn.err}")
         cfg.state.mkdir(parents=True, exist_ok=True)
         (cfg.state / "limit-until").write_text(f"{until}\n")
         call(cfg, "POST", "/pause", {"until": until})
