@@ -176,6 +176,23 @@ def test_a_plugin_may_take_the_owners_text_or_choose_the_conversation_but_never_
     assert seen == ["to the open chat", "what is new?"]
 
 
+@pytest.mark.parametrize("busy", [False, True])
+def test_a_plugin_that_takes_every_line_out_is_not_overruled(env, monkeypatch, busy):
+    """`chat_answer` returned "": the text it took out must not come back, at the end of the turn or while background work still runs. None keeps the text."""
+    w, run, _ = env
+    monkeypatch.setattr(sr, "ANSWER_GRACE_S", 0.1)
+    first = sr.hooks.first
+    monkeypatch.setattr(sr.hooks, "first", lambda name, *a: ("" if "Zanzibar" in a[1] else None) if name == "chat_answer" else first(name, *a))
+    assert run([init(), {"line": {"type": "assistant", "session_id": SID, "message": {"content": [{"type": "text", "text": "About Zanzibar."}]}}}, {"sleep": 0.3},
+                result("The Zanzibar numbers."), *([{"sleep": 0.6}] if busy else [])]) == 0
+    assert "Zanzibar" not in json.dumps(w.calls)
+    assert [s["text"] for s in w.says() if not s.get("key")] == [sr.tr("run.empty")]
+    assert w.acks() == [{"status": "done"}]
+    w.calls.clear()
+    assert run([init(), result("All quiet.")]) == 0
+    assert w.says()[-1]["text"] == "All quiet."
+
+
 def test_a_timeout_with_no_answer_is_still_a_failure(env):
     w, run, tmp = env
     wf = json.loads((tmp / "wf.json").read_text())

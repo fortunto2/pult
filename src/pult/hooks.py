@@ -11,7 +11,8 @@
                                                An ActionResult: the plugin took it (say, into a chat that is open), no turn is run. None: the turn runs;
                                                the plugin may first set ctx.sess["claude_session_id"] and ctx.cwd to choose which conversation continues
     def chat_answer(ctx: Ctx, text: str) -> str | None
-                                               the last look at what a chat turn says to the owner (answer and live line); None keeps the text
+                                               the last look at what a chat turn says to the owner (answer and live line); None keeps the text,
+                                               "" says none of it: the owner reads that the answer is empty
     def draft_rules() -> str                   appended to the rules of a restricted read-and-draft job
     def item_args(cmd: str, parser) -> None    add flags to one `bot-item` subcommand (decision, card, put)
     def item_gate(cmd: str, args, body: str) -> tuple[str, str] | None

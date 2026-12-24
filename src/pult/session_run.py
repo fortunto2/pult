@@ -643,7 +643,10 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
         return None
     sent: list[dict] = []   # results already in the chat
     if not draft or is_forwarded(ev):
-        prog.clean = lambda text: hooks.first("chat_answer", ctx, text) or text
+        def last_look(text: str) -> str:
+            seen = hooks.first("chat_answer", ctx, text)
+            return text if seen is None else seen   # "" is an answer too: the plugin took every line out
+        prog.clean = last_look
 
     def answer_now(res: dict) -> None:
         """An answer whose process is still busy in the background. A bad result (the usage limit is one) waits for the end, where it is handled."""
@@ -652,7 +655,7 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
             return
         prog.clear()
         try:
-            say_parts(cfg, sess["id"], prog.clean(text), reply_to=None if sent else ev.get("reply_to"), loud=bool(NEEDS_YOU.search(res["result"])))
+            say_parts(cfg, sess["id"], prog.clean(text) or tr("run.empty"), reply_to=None if sent else ev.get("reply_to"), loud=bool(NEEDS_YOU.search(res["result"])))
         except (OSError, ValueError) as e:   # not in `sent`: the end of the turn sends it again
             print(f"event {ev['id']}: the answer did not go out early, it waits for the end of the turn: {e!r}", file=sys.stderr)
             return
