@@ -5,12 +5,17 @@
 # The personal list never enters the repo. A missing file is a warning, not a failure, so a fresh clone and CI still pass on the generic rules.
 # Known-fine matches go in scripts/scrub-allow.txt as `path-regex<TAB>content-regex` lines (each with a reason in a # comment above it).
 #   scripts/check-public.sh            working tree (tracked and new, not ignored)
+#   scripts/check-public.sh --staged   the index: exactly what `git commit` would record (the pre-commit hook), scrub-allow.txt included
 #   scripts/check-public.sh --history  also every commit message, author line and diff
-# Exit 0 clean, 1 a match, 2 could not run.
+# Exit 0 clean, 1 a match, 2 could not run or could not read something it had to scan (a refusal too).
 set -u
 cd "$(git rev-parse --show-toplevel)" || exit 2
 SCRUB_FILE="${PULT_SCRUB_FILE:-$HOME/.config/pult/scrub-patterns.txt}"
-HISTORY=0; [ "${1:-}" = "--history" ] && HISTORY=1
+HISTORY=0 STAGED=0
+case "${1:-}" in '') ;; --history) HISTORY=1 ;; --staged) STAGED=1 ;; *) echo "check-public: unknown option $1" >&2; exit 2 ;; esac
+TMP="$(mktemp -d)" || exit 2
+trap 'rm -rf "$TMP"' EXIT
+fail() { echo "check-public: $1; refusing" >&2; exit 2; }
 
 GENERIC=(
   '[A-Za-z0-9-]+\.workers\.dev'
@@ -35,33 +40,46 @@ ALLOW_EMAIL='(noreply|no-reply)@|@example\.(com|org)|@users\.noreply\.github\.co
 # each entry is a short hash, and the identity check below keeps the list from growing.
 KNOWN_AUTHOR_SLIPS='^(commit )?(21900ef|64eb711) '
 
-files() { git ls-files -co --exclude-standard | grep -vE '^scripts/(scrub-allow\.txt|check-public\.sh)$|(^|/)(node_modules|\.venv|_work)/|(^|/)(package-lock\.json|uv\.lock)$|\.(png|jpg|ico|woff2?)$'; }
+SKIP='^scripts/(scrub-allow\.txt|check-public\.sh)$|(^|/)(node_modules|\.venv|_work)/|(^|/)(package-lock\.json|uv\.lock)$|\.(png|jpg|ico|woff2?)$'
+# The scanned files live under ROOT, their NUL-delimited names in $TMP/files. For --staged ROOT is a copy of the index (a symlink as its target text),
+# so a value that is staged but already gone from the working copy is seen, and an allow line that is not staged does not count.
+ROOT=.
+if [ "$STAGED" = 1 ]; then
+  ROOT="$TMP/index"
+  git ls-files -s -z > "$TMP/entries" || fail "cannot list the index"
+  while IFS= read -r -d '' f; do
+    case "$f" in 160000*) ;; *) printf '%s\0' "${f#*$'\t'}" ;; esac   # a submodule entry is a commit id, not a file
+  done < "$TMP/entries" > "$TMP/names"
+  git -c core.symlinks=false -c core.autocrlf=false checkout-index -z --stdin --prefix="$ROOT/" < "$TMP/names" || fail "cannot read the index"
+else
+  git ls-files -co --exclude-standard -z > "$TMP/entries" || fail "cannot list the files"
+  while IFS= read -r -d '' f; do [ -f "$f" ] && printf '%s\0' "$f"; done < "$TMP/entries" > "$TMP/names"   # tracked but deleted here: nothing to read
+fi
+while IFS= read -r -d '' f; do [[ $f =~ $SKIP ]] || printf '%s\0' "$f"; done < "$TMP/names" > "$TMP/files"
+
 allowed() {  # $1 path, $2 matching line
-  [ -f scripts/scrub-allow.txt ] || return 1
+  [ -f "$ROOT/scripts/scrub-allow.txt" ] || return 1
   local p c
   while IFS=$'\t' read -r p c; do
     case "$p" in ''|'#'*) continue ;; esac
     if printf '%s' "$1" | grep -qE -- "$p" && printf '%s' "$2" | grep -qE -- "$c"; then return 0; fi
-  done < scripts/scrub-allow.txt
+  done < "$ROOT/scripts/scrub-allow.txt"
   return 1
 }
 
 bad=0
-scan() {  # $1 label, stdin: "path:line:text"
-  local hit path text
-  while IFS= read -r hit; do
-    path="${hit%%:*}"; text="${hit#*:*:}"
+scan() {  # $1 label, $2 regex, $3 extra grep flags
+  local path text
+  # grep's 1 is "no match"; anything above it means a file or the pattern could not be read, and an unread file is not a clean one
+  (cd "$ROOT" && xargs -0 bash -c 'grep --null -Hn"$1"E -e "$2" -- "${@:3}"; [ $? -le 1 ]' grep "${3:-}" "$2") < "$TMP/files" > "$TMP/hits" || fail "the $1 scan failed"
+  while IFS= read -r -d '' path && IFS= read -r text; do
     if [ "$1" = generic ] && printf '%s' "$text" | grep -qiE -- "$ALLOW_EMAIL" && ! printf '%s' "$text" | grep -qE -- '[0-9]{8,}|workers\.dev|sk-|ghp_|AKIA|/Users/|/home/'; then continue; fi
-    allowed "$path" "$text" && continue
-    printf '%s: %s\n' "$1" "${hit:0:200}"; bad=1
-  done
+    allowed "$path" "${text#*:}" && continue
+    text="$path:$text"; printf '%s: %s\n' "$1" "${text:0:200}"; bad=1
+  done < "$TMP/hits"
 }
 
-FILES="$(files)"
-for re in "${GENERIC[@]}"; do
-  # shellcheck disable=SC2086
-  scan generic < <(printf '%s\n' "$FILES" | xargs grep -HnE -- "$re" 2>/dev/null)
-done
+for re in "${GENERIC[@]}"; do scan generic "$re"; done
 
 # The identity this commit will carry: a real address in the author or committer line is as public as the code.
 # Fix: git config user.email <login>@users.noreply.github.com (in every checkout, including a submodule one).
@@ -74,12 +92,23 @@ for who in AUTHOR COMMITTER; do
   fi
 done
 
+# Every message and author line, then every patch: a value that a later commit removed is still public in the earlier one.
+if [ "$HISTORY" = 1 ]; then
+  { git log --all --format='commit %h %an <%ae>%n%B' &&
+    git log --all -p --format= -- . ':!uv.lock' ':!worker/package-lock.json' ':!scripts/check-public.sh' ':!scripts/scrub-allow.txt'; } > "$TMP/log" || fail "cannot read the history"
+  LC_ALL=C sed 's/^[+ -]//' "$TMP/log" | grep -avE -- "$KNOWN_AUTHOR_SLIPS" > "$TMP/history"
+fi
+in_history() {  # $1 regex, $2 extra grep flags: the matching history lines
+  grep -a"${2:-}"E -e "$1" "$TMP/history" > "$TMP/hits"; [ $? -le 1 ] || fail "the history scan failed"
+}
+
 if [ -f "$SCRUB_FILE" ]; then
-  while IFS= read -r re; do
+  while IFS= read -r re || [ -n "$re" ]; do
     case "$re" in ''|'#'*) continue ;; esac
-    scan personal < <(printf '%s\n' "$FILES" | xargs grep -HniE -- "$re" 2>/dev/null)
+    scan personal "$re" i
     if [ "$HISTORY" = 1 ]; then
-      hist="$(git log --all --format='%h %an <%ae>%n%B' | grep -vE -- "$KNOWN_AUTHOR_SLIPS" | grep -niE -- "$re" | head -3)"
+      in_history "$re" ni
+      hist="$(head -3 "$TMP/hits" | cut -c1-200)"
       [ -n "$hist" ] && { printf 'personal (history): %s\n' "$hist"; bad=1; }
     fi
   done < "$SCRUB_FILE"
@@ -89,7 +118,8 @@ fi
 
 if [ "$HISTORY" = 1 ]; then
   for re in "${GENERIC[@]}"; do
-    hist="$(git log --all -p --format='commit %h %an <%ae>%n%B' -- . ':!uv.lock' ':!worker/package-lock.json' ':!scripts/check-public.sh' ':!scripts/scrub-allow.txt' 2>/dev/null | sed 's/^[+ -]//' | grep -E -- "$re" | grep -vE "$ALLOW_EMAIL" | grep -vE "$HISTORY_FINE" | grep -vE -- "$KNOWN_AUTHOR_SLIPS" | head -3 | cut -c1-200)"
+    in_history "$re"
+    hist="$(grep -avE "$ALLOW_EMAIL" "$TMP/hits" | grep -avE "$HISTORY_FINE" | head -3 | cut -c1-200)"
     [ -n "$hist" ] && { printf 'generic (history, %s): %s\n' "$re" "$hist"; bad=1; }
   done
 fi

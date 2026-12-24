@@ -46,7 +46,7 @@ make release V=X.Y.Z                         # after CHANGELOG.md has the sectio
 cd .. && git add core && git commit -m "core: bump to vX.Y.Z"
 ```
 
-Run `make hooks` once in `core/`: it installs the pre-commit scrub (`scripts/check-public.sh`), which checks every commit against generic id, host and key shapes plus your own patterns in `${PULT_SCRUB_FILE:-~/.config/pult/scrub-patterns.txt}` (names, ids, hosts you never want in a public commit). Without that file it warns and runs only the generic rules.
+Run `make hooks` once in `core/`: it installs the pre-commit scrub (`scripts/check-public.sh`), which checks what every commit would record (the index, not the working copy) against generic id, host and key shapes plus your own patterns in `${PULT_SCRUB_FILE:-~/.config/pult/scrub-patterns.txt}` (names, ids, hosts you never want in a public commit). Without that file it warns and runs only the generic rules.
 
 ## The worker side: `createApp({ extensions })`
 

@@ -4,6 +4,8 @@ Semantic versions. A core change is made here first; a private layer bumps its s
 
 ## Unreleased
 
+- The pre-commit hook scans what the commit records. `check-public.sh --staged` reads the index (its `scrub-allow.txt` included), so a private value that was staged and then removed from the working copy only is refused. `--history` looks for your personal patterns in every patch, not only in messages, so `make release` can now stop on a value an older commit carried. A file or pattern that cannot be read is exit 2, never «clean».
+
 ## 0.8.0 (2026-12-24)
 
 - An answer that quotes a limit («you've hit your CI spending limit» in a mail) is an answer. `session-run` looked for the usage-limit sentence in every result, so such a turn was thrown away, the queue was paused and the turn was requeued with its try refunded, over and over. Only a run that failed, or left no result, can now be the usage limit, and the wording is `usage_limit.is_limit` for every caller.

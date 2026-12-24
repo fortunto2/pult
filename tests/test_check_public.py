@@ -1,0 +1,106 @@
+"""check-public.sh and the pre-commit hook: what is scanned is what git would record, and what could not be scanned is not clean."""
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+SECRET = "Zanzibar Project"   # stands in for a private name
+HOME_PATH = "/Users" + "/someone/x"   # in two pieces, or this file is a match itself
+
+
+def sh(cwd, *a, scrub=None):
+    ident = {f"GIT_{w}_{k}": v for w in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@users.noreply.github.com"))}
+    env = {"PATH": os.environ["PATH"], "HOME": str(cwd), "PULT_SCRUB_FILE": str(scrub or Path(cwd).parent / "scrub.txt"), **ident}
+    return subprocess.run([str(x) for x in a], cwd=cwd, capture_output=True, text=True, env=env)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A repository with the hook installed the way `make hooks` does it, and a personal list with one name."""
+    (tmp_path / "scrub.txt").write_text("# names\nzanzibar")   # no newline at the end: the last line counts too
+    work = tmp_path / "work"
+    (work / "scripts").mkdir(parents=True)
+    for f in ("pre-commit", "check-public.sh"):
+        shutil.copy(SCRIPTS / f, work / "scripts" / f)
+    sh(work, "git", "init", "-q", "-b", "main")
+    (work / "a.txt").write_text("hello\n")
+    sh(work, "git", "add", "-A")
+    assert sh(work, "git", "commit", "-qm", "one").returncode == 0
+    (work / ".git/hooks").mkdir(exist_ok=True)
+    (work / ".git/hooks/pre-commit").symlink_to(work / "scripts/pre-commit")
+    return work
+
+
+def commits(work):
+    return int(sh(work, "git", "rev-list", "--count", "HEAD").stdout)
+
+
+def test_a_value_staged_and_then_removed_from_the_working_copy_is_refused(repo):
+    (repo / "a.txt").write_text(f"{SECRET}\n")
+    sh(repo, "git", "add", "a.txt")
+    (repo / "a.txt").write_text("hello again\n")
+    r = sh(repo, "git", "commit", "-qm", "two")
+    assert r.returncode != 0 and commits(repo) == 1
+    assert "personal: a.txt:1:" in r.stdout + r.stderr
+
+
+def test_a_value_only_in_the_working_copy_does_not_stop_a_clean_commit(repo):
+    (repo / "b.txt").write_text("fine\n")
+    sh(repo, "git", "add", "b.txt")
+    (repo / "a.txt").write_text(f"{SECRET}\n")
+    assert sh(repo, "git", "commit", "-qm", "two").returncode == 0
+    # `git commit --only` builds its own index: the hook must read that one
+    assert sh(repo, "git", "commit", "-qm", "three", "--only", "a.txt").returncode != 0
+    assert commits(repo) == 2
+
+
+def test_an_unstaged_allow_line_does_not_excuse_a_staged_value(repo):
+    (repo / "a.txt").write_text(f"home {HOME_PATH}\n")
+    sh(repo, "git", "add", "a.txt")
+    (repo / "scripts/scrub-allow.txt").write_text("^a.txt$\tsomeone\n")
+    assert sh(repo, "scripts/check-public.sh").returncode == 0
+    assert sh(repo, "scripts/check-public.sh", "--staged").returncode == 1
+    sh(repo, "git", "add", "scripts/scrub-allow.txt")
+    assert sh(repo, "scripts/check-public.sh", "--staged").returncode == 0
+
+
+@pytest.mark.parametrize("name", ["with space.txt", "new\nline.txt", "co:lon.txt", "кириллица.txt", "'quote.txt"])
+@pytest.mark.parametrize("mode", [[], ["--staged"]])
+def test_no_file_name_hides_a_file(repo, name, mode):
+    (repo / name).write_text(f"{SECRET}\n")
+    sh(repo, "git", "add", "-A")
+    assert sh(repo, "scripts/check-public.sh", *mode).returncode == 1
+
+
+def test_the_target_of_a_staged_symlink_is_content(repo):
+    (repo / "link").symlink_to(HOME_PATH)
+    sh(repo, "git", "add", "link")
+    assert sh(repo, "scripts/check-public.sh", "--staged").returncode == 1
+
+
+def test_what_cannot_be_scanned_is_refused_not_clean(repo, tmp_path):
+    (tmp_path / "scrub.txt").write_text("zanz(ibar\n")   # not a regex
+    assert sh(repo, "scripts/check-public.sh").returncode == 2
+    (tmp_path / "scrub.txt").write_text("zanzibar\n")
+    assert sh(repo, "scripts/check-public.sh").returncode == 0
+    (repo / "a.txt").chmod(0)
+    assert sh(repo, "scripts/check-public.sh").returncode == 2
+    assert sh(repo, "scripts/check-public.sh", "--stagd").returncode == 2
+
+
+def test_history_finds_a_personal_value_a_later_commit_removed(repo):
+    (repo / ".git/hooks/pre-commit").unlink()   # a clone where `make hooks` was never run
+    for text in (f"{SECRET}\n", "hello\n"):
+        (repo / "a.txt").write_text(text)
+        assert sh(repo, "git", "commit", "-qam", "edit").returncode == 0
+    assert sh(repo, "scripts/check-public.sh").returncode == 0
+    r = sh(repo, "scripts/check-public.sh", "--history")
+    assert r.returncode == 1 and "personal (history)" in r.stdout
+
+
+def test_a_deleted_file_is_not_a_scan_failure(repo):
+    (repo / "a.txt").unlink()
+    assert sh(repo, "scripts/check-public.sh").returncode == 0
