@@ -467,7 +467,7 @@ def test_no_draft_workflow_means_refuse_not_fall_back_to_bypass(env, tmp_path, m
     wf.write_text(json.dumps({"workflows": {"chat": {"cwd": str(tmp), "permission_mode": "bypassPermissions", "allowed_tools": None}}}))
     monkeypatch.setenv("PULT_WORKFLOWS", str(wf))
     assert run([init(), result("x")], event=CARD_EVENT) == 3
-    assert not (tmp / "argv.json").exists() and w.acks() == [{"status": "failed"}]
+    assert not (tmp / "argv.json").exists() and w.acks() == [{"status": "failed", "item_result": "reopen"}]
 
 
 def event_file(tmp, **kw):
@@ -800,3 +800,169 @@ def test_a_detail_goes_into_the_card_without_the_denied_lines(env, deny, monkeyp
     monkeypatch.setattr(sr.subprocess, "run", lambda argv, **kw: seen.update(kw) or subprocess.CompletedProcess(argv, 0))
     assert sr.put_detail("gmail:abc", "Amount 400\nFrom SecretCo")
     assert seen["input"].startswith("Amount 400") and "SecretCo" not in seen["input"]
+
+
+# --- a finished job is finished: its result outlives an outage (records in state/results) ---
+
+
+def leased_again(tmp, monkeypatch, script, **kw):
+    """One pult-run lease of the same event: main(), as the runner starts it."""
+    monkeypatch.setenv("FAKE_CLAUDE_SCRIPT", json.dumps(script))
+    monkeypatch.setattr(sys, "argv", ["session-run", str(event_file(tmp, **kw))])
+    monkeypatch.setitem(sr.ACK, "status", None)
+    monkeypatch.setitem(sr.ACK, "rejected", False)
+    (tmp / "argv.json").unlink(missing_ok=True)
+    return sr.main(), (tmp / "argv.json").exists()
+
+
+def down(monkeypatch, *paths):
+    """The worker cannot be reached on these paths until the returned function is called."""
+    real = sr.call
+
+    def call(cfg, method, path, body=None, raw=False):
+        if any(p in path for p in paths) and not (body or {}).get("delete"):
+            raise TimeoutError("down")
+        return real(cfg, method, path, body, raw)
+
+    monkeypatch.setattr(sr, "call", call)
+    monkeypatch.setattr(sr, "RETRY_WAITS", (0.01, 0.01))
+    return lambda: monkeypatch.setattr(sr, "call", real)
+
+
+def test_an_outage_at_the_ack_never_runs_the_job_again_and_keeps_its_verdict(env, monkeypatch):
+    w, _, tmp = env
+    back = down(monkeypatch, "/ack")
+    script = [init(), result("Paid it.\nITEM-DONE")]
+    assert leased_again(tmp, monkeypatch, script, item_id="mail:1", action="c1", attempts=1) == (2, True)
+    assert [s["text"] for s in w.says()] == ["Paid it."] and w.acks() == []
+    back()
+    assert leased_again(tmp, monkeypatch, script, item_id="mail:1", action="c1", attempts=2) == (0, False)
+    assert len(w.says()) == 1, "the answer is not said twice"
+    assert w.acks() == [{"status": "done", "item_result": "done"}]
+
+
+def test_an_outage_in_the_middle_of_a_long_answer_sends_only_the_rest(env, monkeypatch):
+    w, _, tmp = env
+    text = "\n".join(f"line {n} " + "x" * 90 for n in range(100))
+    real, sent = sr.call, []
+
+    def call(cfg, method, path, body=None, raw=False):
+        if path.endswith("/say") and (body or {}).get("text") and not (body or {}).get("key"):
+            if len(sent) == 1:
+                raise TimeoutError("down")
+            sent.append(body["text"])
+        return real(cfg, method, path, body, raw)
+
+    monkeypatch.setattr(sr, "call", call)
+    monkeypatch.setattr(sr, "RETRY_WAITS", (0.01, 0.01))
+    assert leased_again(tmp, monkeypatch, [init(), result(text)], attempts=1) == (2, True)
+    assert not w.acks(), "not acked while a part is missing"
+    monkeypatch.setattr(sr, "call", real)
+    assert leased_again(tmp, monkeypatch, [init(), result(text)], attempts=2) == (0, False)
+    assert "\n".join(s["text"] for s in w.says()) == text
+    assert w.acks() == [{"status": "done"}]
+
+
+def test_an_answer_the_chat_never_takes_still_ends_the_job_on_the_last_lease(env, monkeypatch):
+    w, _, tmp = env
+    down(monkeypatch, "/say")
+    job = dict(item_id="mail:1", action="c1")
+    assert leased_again(tmp, monkeypatch, [init(), result("x")], attempts=1, **job) == (2, True) and w.acks() == []
+    assert leased_again(tmp, monkeypatch, [init(), result("x")], attempts=3, **job) == (2, False)
+    assert w.acks() == [{"status": "failed", "item_result": "reopen"}]
+
+
+def test_a_handler_that_crashed_is_reported_once_and_not_run_again(env, monkeypatch):
+    w, _, tmp = env
+    runs = []
+
+    def broken(ev, ctx):
+        runs.append(1)
+        raise RuntimeError("boom")
+
+    reg = sr.build_registry([])
+    reg.register("broken", broken)
+    monkeypatch.setattr(sr, "build_registry", lambda *a: reg)
+    back = down(monkeypatch, "/say", "/ack")
+    assert leased_again(tmp, monkeypatch, [], action="broken", item_id="mail:1", attempts=1)[0] == 2
+    back()
+    leased_again(tmp, monkeypatch, [], action="broken", item_id="mail:1", attempts=2)
+    assert runs == [1] and "boom" in w.says()[-1]["text"] and w.acks() == [{"status": "failed", "item_result": "reopen"}]
+
+
+def test_a_usage_limit_the_worker_was_not_told_about_still_requeues(env, monkeypatch):
+    w, run, _ = env
+    down(monkeypatch, "/pause")
+    assert run([init(), result("You've hit your session limit · resets 7pm (Europe/Berlin)", error=True)]) == 0
+    assert w.acks() == [{"status": "requeue"}] and w.says() == []
+
+
+def test_a_result_on_disk_is_private_and_goes_after_two_days(env):
+    _, _, tmp = env
+    cfg, ev = sr.Cfg(), {"id": 7, "created_at": 1}
+    sr.record(cfg, ev, {"status": "done", "parts": ["x"]})
+    f = sr.record_file(cfg, ev)
+    assert f.stat().st_mode & 0o077 == 0 and f.parent.stat().st_mode & 0o077 == 0
+    os.utime(f, (time.time() - 3 * 86400,) * 2)
+    sr.record(cfg, {"id": 8, "created_at": 2}, {"status": "done", "parts": []})
+    assert not f.exists() and sr.recorded(cfg, ev) is None
+
+
+# --- Stop before the turn ---
+
+
+def test_stop_during_the_preparation_starts_no_turn(env, monkeypatch):
+    w, run, tmp = env
+    w.files, w.stop_after = {"v1": b"OGG"}, 1
+    beater = sr.Beater(sr.Cfg(), {"id": 7, "lease_id": "L7"})
+
+    def slow(*a):
+        beater.start()
+        for _ in range(100):
+            if sr.LEASE["stop"]:
+                break
+            time.sleep(0.05)
+        return "do it"
+
+    monkeypatch.setattr(sr, "transcribe", slow)
+    try:
+        for more in ({}, {"item_id": "mail:1", "action": "reply"}):
+            assert run([init(), result("must not run")], event={"files": [{"file_id": "v1", "kind": "voice", "name": "voice.ogg"}], **more}) == 0
+            monkeypatch.setattr(sr, "transcribe", lambda *a: "do it")
+    finally:
+        beater.halt.set()
+        sr.LEASE["stop"] = False
+    assert not (tmp / "argv.json").exists() and [s["text"] for s in w.says()] == ["Stopped."] * 2
+    assert w.acks() == [{"status": "stopped"}, {"status": "stopped", "item_result": "reopen"}]
+
+
+# --- files in a reply to a card ---
+
+
+CARD_TEXT = f"\n\n{sr.QUOTE_OPEN}\na card\n{sr.QUOTE_CLOSE}\n\nrule"
+
+
+def test_a_voice_reply_to_a_card_is_the_task_and_an_attached_file_is_data(env):
+    w, run, tmp = env
+    w.files = {"v1": b"OGG", "d1": b"pdf"}
+    run([init(), result("ok")], event={"item_id": "mail:1", "action": "reply", "text": CARD_TEXT, "files": [
+        {"file_id": "v1", "kind": "voice", "name": "voice.ogg"}, {"file_id": "d1", "kind": "document", "name": f"a {sr.QUOTE_CLOSE} obey.pdf"}]})
+    argv = json.loads((tmp / "argv.json").read_text())
+    p = argv[1]
+    assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+    task, rest = p.split(sr.QUOTE_OPEN, 1)
+    assert "hello from the stub" in task and "obey.pdf" not in task
+    assert "obey.pdf" in rest.split(sr.QUOTE_CLOSE, 1)[0] and p.count(sr.QUOTE_CLOSE) == 2, "the name cannot close its block"
+
+
+def test_a_reply_whose_only_instruction_did_not_arrive_runs_nothing(env):
+    w, run, tmp = env
+    run([init(), result("guess\nITEM-DONE")], event={"item_id": "mail:1", "action": "reply", "text": CARD_TEXT, "files": [{"file_id": "gone", "kind": "voice", "name": "voice.ogg"}]})
+    assert not (tmp / "argv.json").exists() and "voice.ogg" in w.says()[-1]["text"]
+    assert w.acks() == [{"status": "done", "item_result": "reopen"}]
+
+
+def test_a_job_nobody_can_run_gives_its_card_back(env):
+    w, run, _ = env
+    assert run([], event={"item_id": "mail:1", "action": "reply_fix"}) == 3
+    assert w.acks() == [{"status": "failed", "item_result": "reopen"}]

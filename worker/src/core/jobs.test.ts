@@ -1,0 +1,187 @@
+// A job and the card it was started from: who may run it, whose content its result speaks about, and what the owner sent along.
+import assert from 'node:assert/strict';
+import { after, test } from 'node:test';
+import { createApp } from './app.ts';
+import { cards, configureCards } from './cardconfig.ts';
+import { digestViews } from './digest.ts';
+import type { Env } from './env.ts';
+import { cardRev, undoRev } from './grammar.ts';
+import { hourly } from './hourly.ts';
+import { grammyTg } from './tg.ts';
+import { beat, enqueue, getEvent, pull, recordLiveSeen, requestStop } from './queue.ts';
+import { callbackData, keyboard, render } from './render.ts';
+import { getItem } from './store.ts';
+import { liveSession } from './sessions.ts';
+import { makeDb } from './testkit.ts';
+import { telegramStub } from './tgstub.ts';
+
+const OWNER = 42, stub = await telegramStub();
+after(() => stub.close());
+const app = createApp();
+const env = (): Env => ({ CHAT_ID: String(OWNER), TELEGRAM_BOT_TOKEN: '123:test', TG_SECRET: 's', RUN_KEY: 'k', DB: makeDb(), TELEGRAM_API_ROOT: stub.root, OWNER_TZ: 'UTC' });
+const api = async (e: Env, path: string, body: unknown) => (await app.fetch(new Request(`https://w.test${path}`, { method: 'POST', headers: { Authorization: 'Bearer k' }, body: JSON.stringify(body) }), e)).json() as Promise<Record<string, any>>;
+const who = { id: OWNER, is_bot: false, first_name: 'x' }, chat = { id: OWNER, type: 'private' };
+let updates = 100;
+const hook = (e: Env, body: object) => app.fetch(new Request('https://w.test/tg', { method: 'POST', body: JSON.stringify({ update_id: ++updates, ...body }), headers: { 'content-type': 'application/json', 'X-Telegram-Bot-Api-Secret-Token': 's' } }), e);
+const press = (e: Env, data: string) => hook(e, { callback_query: { id: `q${updates}`, from: who, chat_instance: 'c', data, message: { message_id: 7, date: 1, chat } } });
+const reply = (e: Env, message_id: number, to: number, more: object) => hook(e, { message: { message_id, date: 1, chat, from: who, reply_to_message: { message_id: to, date: 1, chat }, ...more } });
+const put = (e: Env, title = 'Invoice 1', more: object = {}) => api(e, '/items', { id: 'mail:1', title, custom_actions: [{ label: 'More', instruction: 'gather' }, { label: 'Check', instruction: 'check it' }], ...more });
+const card = async (e: Env) => (await getItem(e.DB, OWNER, 'mail:1'))!;
+const custom = async (e: Env, id: string) => { const c = await card(e); await press(e, callbackData(c.short, id, cardRev(c))); };
+const lease = async (e: Env) => (await api(e, '/events/pull', { slot: 'interactive' })).event;
+const ack = (e: Env, ev: { id: number; lease_id: string }, more: object) => api(e, `/events/${ev.id}/ack`, { status: 'done', lease_id: ev.lease_id, ...more });
+
+test('two consumers that pull at the same moment never run one session twice', async () => {
+  const e = env(), now = Date.now();
+  await api(e, '/events/pull', { slot: 'interactive' });   // the schema
+  const s = await liveSession(e.DB, OWNER, 'term', now, 'UTC');
+  await enqueue(e.DB, { user_id: OWNER, session_id: s.id, text: 'plain words', priority: 0 }, now);
+  await enqueue(e.DB, { user_id: OWNER, session_id: s.id, text: 'a card job', priority: 1, item_id: 'mail:1', action: 'c1' }, now);
+  await recordLiveSeen(e.DB, s.id, now);   // the terminal is attached: the plain words are its, the card job is the runner's
+  // the runner has read its candidate; the terminal takes the other event before the runner writes
+  const prepare = e.DB.prepare.bind(e.DB); let other: Awaited<ReturnType<typeof pull>> | undefined;
+  e.DB.prepare = (sql: string) => {
+    const st = prepare(sql);
+    if (!/^UPDATE events SET status = 'running'/.test(sql) || other !== undefined) return st;
+    other = null;
+    const bind = st.bind.bind(st);
+    st.bind = (...a: unknown[]) => { const b = bind(...a), run = b.run.bind(b); b.run = (async () => { other = await pull(e.DB, 'live', now, s.id); return run(); }) as never; return b; };
+    return st;
+  };
+  const mine = await pull(e.DB, 'interactive', now);
+  const running = (await prepare("SELECT id FROM events WHERE status = 'running'").all()).results.length;
+  assert.equal(running, 1); assert.equal(mine, null); assert.equal(other!.text, 'plain words');
+});
+
+test('a turn the owner stopped is not run again when its runner dies', async () => {
+  const e = env(), now = Date.now();
+  await api(e, '/events/pull', { slot: 'interactive' });
+  const id = await enqueue(e.DB, { user_id: OWNER, session_id: 's1', text: 'long', priority: 0 }, now), ev = (await pull(e.DB, 'interactive', now))!;
+  await requestStop(e.DB, OWNER, 's1', now);
+  assert.deepEqual(await beat(e.DB, id, ev.lease_id!, now), { ok: true, stop: true });
+  assert.equal(await pull(e.DB, 'interactive', now + 10 * 60e3), null);
+  assert.equal((await getEvent(e.DB, id))!.status, 'stopped');
+});
+
+test('a finished job closes the content it was started for, never the one that replaced it', async () => {
+  for (const replaced of [false, true]) {
+    const e = env(); await put(e); await custom(e, 'c1');
+    const ev = await lease(e);
+    if (replaced) await put(e, 'Invoice 2, another sum');
+    await ack(e, ev, { item_result: 'done' });
+    const c = await card(e);
+    assert.deepEqual([c.state, c.working], replaced ? ['new', null] : ['done', null], replaced ? 'back on the list with the new content' : 'closed');
+  }
+});
+
+test('while another job of the card waits, a finished one settles nothing', async () => {
+  const e = env(); await put(e); await custom(e, 'c1');
+  const first = await lease(e);
+  await custom(e, 'c2');
+  for (const item_result of ['reopen', 'done']) {
+    await e.DB.prepare("UPDATE events SET status = 'running' WHERE id = ?").bind(first.id).run();
+    await ack(e, first, { item_result });
+    assert.deepEqual([(await card(e)).state, (await card(e)).working], ['snoozed', 'check it']);
+  }
+  await ack(e, await lease(e), { item_result: 'reopen' });
+  assert.equal((await card(e)).working, null, 'the last one decides');
+});
+
+test('an ack sent again because its answer was lost is accepted, another run\'s is not', async () => {
+  const e = env(); await put(e); await custom(e, 'c1');
+  const ev = await lease(e);
+  assert.equal((await ack(e, ev, { item_result: 'reopen' })).ok, true);
+  assert.equal((await ack(e, ev, { item_result: 'reopen' })).ok, true);
+  assert.equal((await ack(e, { ...ev, lease_id: 'other' }, {})).ok, false);
+  assert.equal((await ack(e, ev, { status: 'failed' })).ok, false);
+});
+
+test('a card whose job was stopped in the queue comes back with the next tick; one whose job still waits does not', async () => {
+  const e = env(); await put(e); await custom(e, 'c1');
+  const tick = () => hourly(e, { send: async () => 9, edit: async () => {}, editMarkup: async () => {}, delete: async () => {}, answerCallback: async () => {}, draft: async () => true } as ReturnType<typeof grammyTg>, 'UTC');
+  await tick();
+  assert.equal((await card(e)).working, 'gather');
+  const { session_id } = (await e.DB.prepare('SELECT session_id FROM events').first<{ session_id: string }>())!;
+  await requestStop(e.DB, OWNER, session_id, Date.now());
+  await tick();
+  assert.equal((await card(e)).working, null);
+});
+
+test('a voice note or a file in a reply to a card reaches the job; what is too large is refused aloud', async () => {
+  const e = env(); await put(e);
+  const mid = (await card(e)).tg_message_id!;
+  await reply(e, 60, mid, { voice: { file_id: 'v1', file_size: 1000, mime_type: 'audio/ogg' } });
+  const ev = await lease(e);
+  assert.equal(ev.action, 'reply'); assert.equal(ev.item_id, 'mail:1');
+  assert.deepEqual(ev.files.map((f: { file_id: string; kind: string }) => [f.file_id, f.kind]), [['v1', 'voice']]);
+  assert.match((await card(e)).working!, /voice note/);
+  await ack(e, ev, { item_result: 'reopen' });
+  stub.calls.length = 0;
+  await reply(e, 61, mid, { document: { file_id: 'd1', file_size: 30 * 1024 * 1024, file_name: 'big.pdf' } });
+  assert.equal((await e.DB.prepare('SELECT COUNT(*) AS n FROM events').first<{ n: number }>())!.n, 1, 'no job without its instruction');
+  assert.ok(stub.calls.some(c => c.method === 'sendMessage' && /big\.pdf/.test(JSON.stringify(c.body ?? c))));
+});
+
+test('Done, Not needed and Later pressed twice around an Undo act once', async () => {
+  for (const pick of [(d: string) => d.endsWith(':done'), (d: string) => d.endsWith(':dd'), (d: string) => /:sm_\d+$/.test(d)]) {
+    const e = env(); await put(e);
+    const c = await card(e), all = ([false, 'drop', true] as const).flatMap(m => keyboard(c, true, m, 0, 0, false, { now: Date.now(), tz: 'UTC' }).inline_keyboard.flat());
+    const data = all.map(b => ('callback_data' in b ? b.callback_data : '')).find(pick)!;
+    assert.ok(data, 'the button is there');
+    await press(e, data);
+    const closed = await card(e);
+    assert.ok(['done', 'dropped', 'snoozed'].includes(closed.state));
+    await press(e, callbackData(c.short, 'un', undoRev(closed)));
+    assert.equal((await card(e)).state, 'shown');
+    await press(e, data);   // the second press of the double tap, late
+    assert.equal((await card(e)).state, 'shown', data);
+  }
+});
+
+test('a button drawn before it carried a revision still works', async () => {
+  for (const [a, state] of [['done', 'done'], ['dd', 'dropped'], ['snooze_1h', 'snoozed']]) {
+    const e = env(); await put(e);
+    await press(e, callbackData((await card(e)).short, a));
+    assert.equal((await card(e)).state, state);
+  }
+});
+
+test('Fix is offered only where a runner can do it; elsewhere a reply is an ordinary card reply', async () => {
+  const e = env();
+  try {
+    for (const fix of [true, false]) {
+      configureCards({ fix });
+      await put(e, `Answer ${fix}`);
+      await api(e, '/items/mail%3A1/reply-draft', { text: 'Hello, yes.', hash: (fix ? 'a' : 'b').repeat(64) });
+      const c = await card(e);
+      assert.equal(JSON.stringify(keyboard(c)).includes(':fix_draft'), fix);
+      await reply(e, fix ? 70 : 71, c.tg_message_id!, { text: 'shorter' });
+      const ev = await lease(e);
+      assert.equal(ev.action, fix ? 'reply_fix' : 'reply');
+      await ack(e, ev, { item_result: 'reopen' });
+    }
+  } finally { configureCards({ fix: true }); }
+  assert.equal(cards.fix, true);
+});
+
+test('the parts of a long note live and end together', async () => {
+  const e = env(), note = (id: string, body: string, parts?: number) => api(e, '/items', { id, kind: 'digest', title: 'T', body, parts });
+  const open = async () => (await e.DB.prepare("SELECT id FROM items WHERE state IN ('new','shown') ORDER BY id").all<{ id: string }>()).results.map(r => r.id);
+  await note('standup-2026-01-05', 'a', 3); await note('standup-2026-01-05.2', 'b'); await note('standup-2026-01-05.3', 'c');
+  assert.deepEqual(await open(), ['standup-2026-01-05', 'standup-2026-01-05.2', 'standup-2026-01-05.3'], 'a part does not close the first one');
+  await note('standup-2026-01-05', 'a', 2);
+  assert.deepEqual(await open(), ['standup-2026-01-05', 'standup-2026-01-05.2'], 'a shorter version leaves no old end behind, also when its first part is the same');
+  await note('standup-2026-01-05', 'a', 3); await note('standup-2026-01-05.3', 'c');
+  assert.equal((await open()).length, 3, 'the same end is shown again');
+  await note('standup-2026-01-06', 'd', 1);
+  assert.deepEqual(await open(), ['standup-2026-01-06'], 'the next day closes all of it');
+});
+
+test('a note that fits as it was written is never cut because its layout is longer', async () => {
+  const body = `## ${'A long section title '.repeat(3)}\n${Array.from({ length: 80 }, (_, n) => `- fact number ${n} with a few words`).join('\n')}`;
+  assert.ok(body.length < 3500 && digestViews('T', body).text.length > 4000);
+  const e = env(); await api(e, '/items', { id: 'd1', kind: 'digest', title: 'T', body, parts: 1 });
+  const item = (await getItem(e.DB, OWNER, 'd1'))!, op = render([{ ...item, msg_state: 'none' }], Date.now())[0];
+  assert.ok((op.pm ?? op.text!).length <= 4000);
+  assert.match(op.pm ?? op.text!, /fact number 79/);
+});

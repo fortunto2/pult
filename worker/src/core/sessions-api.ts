@@ -4,7 +4,7 @@ import { MAX_FILE } from './chat.ts';
 import type { Env } from './env.ts';
 import { beat, clearLiveSeen, depth, finish, getEvent, noteSeen, pull, recordLiveSeen, type QEvent } from './queue.ts';
 import { reconcile } from './reconcile.ts';
-import { applyAction, applyUnwork, getItem } from './store.ts';
+import { settleJob } from './store.ts';
 import { clearKeyedMessage, getSetting, keyedMessage, pausedUntil, setKeyedMessage, setPause } from './settings.ts';
 import { clearTarget, getSession, liveSession, recordMsg, setClaudeId } from './sessions.ts';
 import type { Tg } from './tg.ts';
@@ -46,16 +46,14 @@ export async function sessionsRoute(req: Request, u: URL, env: Env, deps: { tg: 
     const b = await body();
     const status = b.status === 'failed' ? 'failed' : b.status === 'stopped' ? 'stopped' : b.status === 'requeue' ? 'requeue' : 'done';
     const ev = await getEvent(env.DB, id);
-    const ok = await finish(env.DB, id, lease(b), status, now);
+    const first = await finish(env.DB, id, lease(b), status, now);
+    // the same ack again, its answer was lost: the runner did nothing wrong, and what the first one left undone on the card is done now
+    const ok = first || (!!lease(b) && ev?.lease_id === lease(b) && ev?.status === status);
     // a card's job is over: ITEM-DONE closes the card, anything else puts it back on the owner's list
     if (ok && ev?.item_id && (b.item_result === 'done' || b.item_result === 'reopen')) {
-      const item = await getItem(env.DB, ev.user_id, ev.item_id);
-      if (item) {
-        const changed = b.item_result === 'done' ? !!(await applyAction(env.DB, { ...item, actions: [...item.actions, 'done'] }, 'done', now, 'job', tz)) : await applyUnwork(env.DB, item, now, 'job');
-        if (changed) await reconcile(env.DB, deps.tg, ev.user_id, now, tz);
-      }
+      if (await settleJob(env.DB, ev, b.item_result, now, tz)) await reconcile(env.DB, deps.tg, ev.user_id, now, tz);
     }
-    if (ok && ev && deps.onAck) await deps.onAck(ev, { status, body: b }).catch(e => console.error('onAck failed', e));   // an extension's follow-up never fails the ack
+    if (first && ev && deps.onAck) await deps.onAck(ev, { status, body: b }).catch(e => console.error('onAck failed', e));   // an extension's follow-up never fails the ack
     return json({ ok });
   }
   m = /^\/sessions\/([^/]+)\/draft$/.exec(p);

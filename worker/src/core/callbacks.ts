@@ -10,7 +10,7 @@ import { reconcile } from './reconcile.ts';
 import { firstFreeDay } from './protected.ts';
 import { deadlineToast, grammarTap, isGrammarTap } from './taps.ts';
 import { deadlineOf } from './fsm.ts';
-import { buttonEvent, replyDraftEvent, type ItemEvent } from './replies.ts';
+import { about, buttonEvent, replyDraftEvent, type ItemEvent } from './replies.ts';
 import { applyAction, getByShort, markedBy, neverChanged, revealHeld, tapDone, unfoldStale } from './store.ts';
 import { S, t } from './strings.ts';
 import type { Tg } from './tg.ts';
@@ -67,7 +67,7 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
     if (unseen) { await answer(unseen); await reconcile(db, tg, owner, now, tz, sleep); return unseen; }
     const tap = action === 'send_draft' ? await tapSend(db, item, now) : action === 'sn' ? await tapCancel(db, item, now) : await tapConfirm(db, item, sy![1], now, tz, opts.sendCap ?? DEFAULT_SENDS_PER_DAY);
     if (tap.event && enqueue) {
-      try { await enqueue({ id: now, at: now, text: `send_draft ${tap.event.row}`, quoted: '', from: { id: owner, name: who.name }, action: 'send_draft', item: { id: item.id, kind: item.kind, title: item.title } }); }
+      try { await enqueue({ id: now, at: now, text: `send_draft ${tap.event.row}`, quoted: '', from: { id: owner, name: who.name }, action: 'send_draft', item: about(item) }); }
       catch (e) {   // the insert may have gone through all the same: only a job that is not there is a failure; when that cannot be told either, the card stays on «Sending…» and the hourly tick decides
         console.error('queueing a send failed', e);
         const job = opts.updateKey ? await eventByUpdate(db, opts.updateKey).catch(() => undefined) : null;

@@ -1,6 +1,6 @@
 // D1 around fsm.ts. Every transition is one conditional UPDATE (compare-and-set on the old state) plus its log row in one batch:
 // zero rows matched means somebody else got there first, and nothing is logged.
-import type { Incoming, Item, LogRow, State } from './contract.ts';
+import { WORK_HOURS, type Incoming, type Item, type LogRow, type State } from './contract.ts';
 import { cardRev } from './grammar.ts';
 import { sweepItem, transition, unwork, upsert, work, type UpsertResult } from './fsm.ts';
 
@@ -87,8 +87,8 @@ export async function applyAction(db: D1Database, item: Item, action: string, no
   const t = transition(item, action, now, by, tz);
   if (!t) return null;
   const res = await db.batch([
-    db.prepare(`UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL WHERE user_id = ? AND id = ? AND state = ? AND gen = ?${updateKey ? ONCE : ''}`)
-      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, item.user_id, item.id, item.state, item.gen ?? 0, ...(updateKey ? [updateKey] : [])),
+    db.prepare(`UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL WHERE user_id = ? AND id = ? AND state = ? AND gen = ? AND hash = ? AND working IS ?${updateKey ? ONCE : ''}`)
+      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, item.user_id, item.id, item.state, item.gen ?? 0, item.hash, item.working, ...(updateKey ? [updateKey] : [])),
     logStmt(db, t.log, updateKey),
   ]);
   return res[0].meta.changes ? t.item : null;
@@ -213,10 +213,28 @@ export async function applyUnwork(db: D1Database, item: Item, now: number, by: s
   const u = unwork(item, now, by);
   if (!u) return false;
   const res = await db.batch([
-    db.prepare("UPDATE items SET state = 'new', snooze_until = NULL, working = NULL, shown_at = NULL, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = 'snoozed' AND working IS NOT NULL").bind(item.user_id, item.id),
+    db.prepare("UPDATE items SET state = 'new', snooze_until = NULL, working = NULL, shown_at = NULL, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = 'snoozed' AND working = ?").bind(item.user_id, item.id, item.working),
     logStmt(db, u.log),
   ]);
   return res[0].meta.changes > 0;
+}
+
+/** A card's job is over: `done` closes the card, `reopen` puts it back on the list. While another job of the card waits or runs nothing changes, the last one decides.
+ *  A `done` speaks about the content the job was queued for: when a feed has replaced it since, the card goes back on the list instead. */
+export async function settleJob(db: D1Database, ev: { id: number; user_id: number; item_id: string; item_rev?: string | null }, result: 'done' | 'reopen', now: number, tz: string): Promise<boolean> {
+  const item = await getItem(db, ev.user_id, ev.item_id);
+  if (!item || await db.prepare("SELECT 1 AS x FROM events WHERE user_id = ? AND item_id = ? AND id != ? AND status IN ('queued','running') LIMIT 1").bind(ev.user_id, ev.item_id, ev.id).first()) return false;
+  if (result === 'done' && (!ev.item_rev || ev.item_rev === cardRev(item))) return !!(await applyAction(db, { ...item, actions: [...item.actions, 'done'] }, 'done', now, 'job', tz));
+  return applyUnwork(db, item, now, 'job');
+}
+
+/** Cards still «working» on a job that ended without a word to the card (stopped in the queue, expired, given up after its tries): back on the list. The mark's time is `snooze_until` minus the working hours. */
+export async function releaseCards(db: D1Database, userId: number, now: number): Promise<number> {
+  const job = (is: string) => `EXISTS (SELECT 1 FROM events e WHERE e.user_id = i.user_id AND e.item_id = i.id AND e.created_at >= i.snooze_until - ${WORK_HOURS * 3600e3} AND e.status IN (${is}))`;
+  const { results } = await db.prepare(`SELECT * FROM items i WHERE user_id = ? AND state = 'snoozed' AND working IS NOT NULL AND ${job("'stopped','failed','expired'")} AND NOT ${job("'queued','running','done'")}`).bind(userId).all<Row>();
+  let n = 0;
+  for (const r of results) if (await applyUnwork(db, rowToItem(r), now, 'job')) n++;
+  return n;
 }
 
 /** The expanded section of a card (the "More" button): kept in the payload, outside the content hash, so it never reopens or re-sends the card. */

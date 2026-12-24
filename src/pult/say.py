@@ -33,7 +33,7 @@ from pult.i18n import t
 UA = cfg.UA
 CTX = cfg.ssl_context()
 LIMIT_TEXT, LIMIT_CAPTION = 4000, 1000   # the worker slices JS strings, so its limits are UTF-16 units, not characters
-ITEM_BODY_LIMIT = int(os.environ.get("PULT_ITEM_BODY_LIMIT") or 30000)   # the worker keeps a note up to this many characters; a rich message holds 32768
+ITEM_BODY_LIMIT = int(os.environ.get("PULT_ITEM_BODY_LIMIT") or 3500)   # one part of a living note: with its title it fits one Telegram message (4000), what is over that never reaches the chat
 
 
 def worker() -> str:
@@ -115,34 +115,13 @@ def say_long(text: str, key: str | None = None, issue: int | None = None, reply_
     return out
 
 
-def _pieces(paras: list[str]) -> list[str]:
-    """Paragraphs no longer than the limit: an oversize one is cut at its last line break or space before the limit, so no text is dropped."""
-    out = []
-    for para in paras:
-        while len(para) > ITEM_BODY_LIMIT:
-            cut = max(para.rfind("\n", 0, ITEM_BODY_LIMIT), para.rfind(" ", 0, ITEM_BODY_LIMIT))
-            cut = cut if cut > ITEM_BODY_LIMIT // 2 else ITEM_BODY_LIMIT
-            out.append(para[:cut])
-            para = para[cut:].lstrip()
-        out.append(para)
-    return out
-
-
 def item_parts(text: str, key: str, kind: str) -> list[dict]:
     """The item bodies for a text: first line is the title; a text over the limit becomes `key`, `key.2`, ... with a continued title."""
     first, _, rest = text.strip().partition("\n")
-    title, rest = first.strip()[:300] or t("say.no_title"), rest.strip()
-    if len(rest) <= ITEM_BODY_LIMIT:
-        return [{"id": key, "kind": kind, "title": title, "body": rest}]
-    chunks, cur = [], ""
-    for para in _pieces(rest.split("\n\n")):
-        if cur and len(cur) + len(para) + 2 > ITEM_BODY_LIMIT:
-            chunks.append(cur)
-            cur = ""
-        cur = f"{cur}\n\n{para}" if cur else para
-    chunks.append(cur)
-    return [{"id": key if n == 1 else f"{key}.{n}", "kind": kind, "title": title if n == 1 else f"{title[:270]} {t('say.part', n=n)}",
-             "body": c[:ITEM_BODY_LIMIT]} for n, c in enumerate(chunks, 1)]
+    title = first.strip()[:300] or t("say.no_title")
+    room = ITEM_BODY_LIMIT - max(0, u16(title) - 300)   # a title of emoji is twice as long for Telegram
+    return [{"id": key if n == 1 else f"{key}.{n}", "kind": kind, "title": title if n == 1 else f"{title[:270]} {t('say.part', n=n)}", "body": body}
+            for n, body in enumerate(split(rest.strip(), room, room), 1)]
 
 
 def roll_item(key: str, kind: str, data: dict, patterns: list | None = None) -> list[dict]:
@@ -160,14 +139,13 @@ def roll_item(key: str, kind: str, data: dict, patterns: list | None = None) -> 
     body = "\n".join([*lines, *([quote] if quote else [])])
     if not re.search(r"\S", str(data.get("title") or "")):
         sys.exit(t("say.roll_title"))
-    return [{"id": key, "kind": kind, "title": title, "body": body[:ITEM_BODY_LIMIT], "payload": {"roll": {"sections": secs, **({"quote": quote} if quote else {})}}}]
+    return [{"id": key, "kind": kind, "title": title, "body": body[:30000], "payload": {"roll": {"sections": secs, **({"quote": quote} if quote else {})}}}]
 
 
 def put_items(parts: list[dict]) -> int:
-    mid = 0
-    for body in parts:
-        mid = mid or (post("/items", body).get("message_id") or 0)
-    return mid
+    """Posts every part; returns the first message id. The first part says how many there are, so the worker closes what a longer version left behind."""
+    ids = [post("/items", {**body, "parts": len(parts)} if n == 0 else body).get("message_id") or 0 for n, body in enumerate(parts)]
+    return next((i for i in ids if i), 0)
 
 
 def strip_denied_lines(text: str, patterns: list) -> str:

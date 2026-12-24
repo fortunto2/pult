@@ -2,4 +2,4 @@
 import { createApp } from './core/app.ts';
 
 export { sameKey } from './core/app.ts';
-export default createApp();
+export default createApp({ cards: { fix: false } });   // the stock runner has no `reply_fix` action

@@ -31,7 +31,7 @@ def test_a_card_is_shown_pressed_and_collapsed(worker, mac_env):
     short = json.loads(run("bot-item", "get", "mail:int-1").stdout)  # public view hides `short`: read it from the keyboard
     assert short["state"] == "shown"
     data = next(b["callback_data"] for row in sent["reply_markup"]["inline_keyboard"] for b in row if b["text"] == "Done")
-    _, short_id, action = data.split(":")
+    _, short_id, _rev, action = data.split(":")
     assert worker.press(short_id, action) == 200
     assert json.loads(run("bot-item", "get", "mail:int-1").stdout)["state"] == "done"
     collapsed = worker.tg.of("editMessageText")[-1]
@@ -42,7 +42,7 @@ def test_a_card_is_shown_pressed_and_collapsed(worker, mac_env):
 def test_a_stranger_pressing_the_owner_s_button_changes_nothing(worker, mac_env):
     run("bot-item", "card", "--id", "mail:int-2", "--title", "Private card")
     data = next(b["callback_data"] for row in worker.tg.of("sendMessage")[-1]["reply_markup"]["inline_keyboard"] for b in row if b["text"] == "Done")
-    _, short_id, action = data.split(":")
+    _, short_id, _rev, action = data.split(":")
     def calls():
         return [m for m, _ in worker.tg.calls if m != "getMe"]   # grammY asks getMe on a cold start; that is not an answer
 

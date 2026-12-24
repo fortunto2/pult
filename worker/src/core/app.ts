@@ -6,7 +6,8 @@ import { configureCards, type CardConfig } from './cardconfig.ts';
 import { itemsRoute } from './api.ts';
 import { draftRoute, sendCap } from './drafts-api.ts';
 import { handleCallback } from './callbacks.ts';
-import { cmdNew, cmdSessions, cmdStop, filesOf, inbound, queueItemEvent, statusLine, stopDraft, switchTo } from './chat.ts';
+import { cardRev } from './grammar.ts';
+import { cmdNew, cmdSessions, cmdStop, fetchable, filesOf, inbound, queueItemEvent, statusLine, stopDraft, switchTo } from './chat.ts';
 import type { Env } from './env.ts';
 import { type AppCtx, type Extension, type MessageCtx, type Route, validate } from './extension.ts';
 import { hourly } from './hourly.ts';
@@ -175,8 +176,8 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
       const line = (i: (typeof items)[number], n: number) => `${n + 1}. ${i.title}` + (state === 'snoozed' ? ` · until ${new Intl.DateTimeFormat('en-GB', { timeZone: tz, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }).format(i.snooze_until ?? 0)}`
         : Math.floor((now - i.first_seen) / 86400e3) >= 1 ? ` · waiting ${Math.floor((now - i.first_seen) / 86400e3)} d` : '');
       const rows = items.flatMap((i, n) => !i.actions.includes('done') ? [] : [state === 'open'   // numbered as in the text: a card without Done leaves a gap
-        ? [{ text: `✓ ${n + 1}`, callback_data: callbackData(i.short, 'done') + NUMBERED }, ...(i.actions.includes('snooze_tomorrow') ? [{ text: `💤 ${n + 1}`, callback_data: callbackData(i.short, 'snooze_tomorrow') + NUMBERED }] : [])]
-        : [{ text: `Done ${n + 1}`, callback_data: callbackData(i.short, 'done') + NUMBERED }]]);
+        ? [{ text: `✓ ${n + 1}`, callback_data: callbackData(i.short, 'done', cardRev(i)) + NUMBERED }, ...(i.actions.includes('snooze_tomorrow') ? [{ text: `💤 ${n + 1}`, callback_data: callbackData(i.short, 'snooze_tomorrow', cardRev(i)) + NUMBERED }] : [])]
+        : [{ text: `Done ${n + 1}`, callback_data: callbackData(i.short, 'done', cardRev(i)) + NUMBERED }]]);
       await ctx.reply(items.map(line).join('\n'), { reply_markup: { inline_keyboard: rows } });
     };
     b.command('open', list('open'));
@@ -218,7 +219,8 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
       if (r?.forward_origin) files.push(...filesOf(r as never).files);
       // a reply to a card keeps its own flow (card context from the store, "working"), and the turn runs in the day's session
       let viaItem: ItemEvent | null = null;
-      try { if (r && !queued) viaItem = await replyEvent(env.DB, tgOf(ctx.api), { userId: owner, name: m.from.first_name, messageId: r.message_id, text, eventId: m.message_id, updateKey: key }, now, tz); }
+      const got = fetchable(files, unsupported);
+      try { if (r && !queued && (text || got.files.length)) viaItem = await replyEvent(env.DB, tgOf(ctx.api), { userId: owner, name: m.from.first_name, messageId: r.message_id, text, files: got.files, eventId: m.message_id, updateKey: key }, now, tz); }
       catch (e) {   // it may be a reply to a card: say so and queue nothing, a chat turn has more rights than a card's job
         console.error('reply lookup failed', e);
         await ctx.reply(S.queue_failed, { reply_parameters: { message_id: m.message_id, allow_sending_without_reply: true } }).catch(() => undefined);
@@ -227,7 +229,7 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
       if (viaItem) await queueCard(ctx, viaItem, 0, now, key);
       const o = viaItem || queued?.item_id ? null : await inbound(env, { userId: owner, messageId: m.message_id, text, replyTo: r?.message_id, quoted: r ? (r.text ?? r.caption ?? '') : '', files, unsupported, updateKey: key, queued }, now, tz);
       await ctx.react('👀').catch(() => undefined);
-      const lines = [...(o?.refusals ?? []), ...(o?.pauseLine ? [o.pauseLine] : [])];
+      const lines = [...(o?.refusals ?? (viaItem ? got.refusals : [])), ...(o?.pauseLine ? [o.pauseLine] : [])];
       if (lines.length) await ctx.reply(lines.join('\n'), { reply_parameters: { message_id: m.message_id } }).catch(() => undefined);
     }
   }

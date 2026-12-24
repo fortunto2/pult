@@ -78,17 +78,18 @@ const confirmKeyboard = (item: Item, draft: DraftInfo, whole: boolean): Markup =
   ...(whole ? [{ text: t('send_yes_btn', { to: draft.to }).slice(0, 60), callback_data: callbackData(item.short, `sy_${confirmToken(item)}`), style: 'danger' } as Button] : []), { text: S.cancel_btn, callback_data: callbackData(item.short, 'sn') }]] });
 
 function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number, stale: number, calm: boolean, x: GrammarCtx): Markup {
+  const rev = cardRev(item);
   const state = item.actions.filter(a => ACTIONS[a]?.tier === 'state');  // draft-tier buttons are the grammar's and the custom ones
   const label = (a: string) => (a === 'done' ? S.done_btn : a === 'drop' ? '✖️' : ACTIONS[a].label);
   const hot: 'danger' | 'primary' | 'success' = item.urgency === 'now' ? 'danger' : item.urgency === 'today' ? 'primary' : 'success';
-  const btn = (a: string): Button => ({ text: label(a), callback_data: callbackData(item.short, a), ...(a === 'done' ? { style: hot } : {}) } as Button);
+  const btn = (a: string): Button => ({ text: label(a), callback_data: callbackData(item.short, a, rev), ...(a === 'done' ? { style: hot } : {}) } as Button);
   const customs = (withCustom ? item.custom : []);
   const details = customs.find(c => c.label === S.details);
-  const cb = (c: { id: string; label: string }, text = c.label): Button => ({ text, callback_data: callbackData(item.short, c.id, cardRev(item)) });  // the instruction stays in the store
+  const cb = (c: { id: string; label: string }, text = c.label): Button => ({ text, callback_data: callbackData(item.short, c.id, rev) });  // the instruction stays in the store
   const others = customs.filter(c => c !== details).map(c => cb(c));
   const snoozes = state.filter(a => ACTIONS[a].snooze);
-  const snoozeRow: Button[] = menu ? [...snoozes.map(btn), { text: S.back, callback_data: callbackData(item.short, SNOOZE_BACK) }]
-    : snoozes.length > 1 ? [{ text: S.later_btn, callback_data: callbackData(item.short, SNOOZE_MENU) }] : snoozes.map(btn);
+  const snoozeRow: Button[] = menu ? [...snoozes.map(btn), { text: S.back, callback_data: callbackData(item.short, SNOOZE_BACK, rev) }]
+    : snoozes.length > 1 ? [{ text: S.later_btn, callback_data: callbackData(item.short, SNOOZE_MENU, rev) }] : snoozes.map(btn);
   const { link, copy } = payloadOf(item);
   const checkId = (item.payload as { check_id?: string } | null)?.check_id;
   const recheck: Button[] = checkId && item.actions.includes('run_check') && ACTIONS.run_check ? [{ text: ACTIONS.run_check.label, callback_data: callbackData(item.short, 'run_check') }] : [];
@@ -100,6 +101,7 @@ function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number
   if (copy) copyBtn.push({ text: S.copy_btn, copy_text: { text: copy.slice(0, 256) } });
   if (item.kind === 'incident' && fix) copyBtn.unshift({ text: S.copy_cmd_btn, copy_text: { text: fix.slice(0, 256) } });
   const rows: Button[][] = [];
+  const fixer: Button[] = cards.fix ? [{ text: S.fix_btn, callback_data: callbackData(item.short, 'fix_draft') }] : [];
   const draft = draftOf(item), ph = phaseOf(item).s;
   const whole = !!draft && sendable(item, x.now ?? Date.now(), x.tz ?? 'UTC');   // no Send and no Yes under a mail that is not all there
   if (GRAMMAR && item.kind === 'decision') {   // one grammar for every decision card (grammar.ts)
@@ -112,12 +114,12 @@ function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number
     if (rep && open && !menu) {   // a drafted chat reply: copy it, fix it, or say it is sent. No send button exists for these.
       const later = g[0].find(b => 'callback_data' in b && b.callback_data.endsWith(':snooze_menu'));
       return { inline_keyboard: [
-        [...(rep.text.length <= COPY_MAX ? [{ text: S.copy_reply_btn, copy_text: { text: rep.text } } as Button] : []), { text: S.fix_btn, callback_data: callbackData(item.short, 'fix_draft') }, { text: S.not_needed, callback_data: callbackData(item.short, 'dm') }],
-        [{ text: S.i_sent_btn, callback_data: callbackData(item.short, 'done'), style: hot }, ...(later ? [later] : []), ...url],
+        [...(rep.text.length <= COPY_MAX ? [{ text: S.copy_reply_btn, copy_text: { text: rep.text } } as Button] : []), ...fixer, { text: S.not_needed, callback_data: callbackData(item.short, 'dm', rev) }],
+        [{ text: S.i_sent_btn, callback_data: callbackData(item.short, 'done', rev), style: hot }, ...(later ? [later] : []), ...url],
       ].filter(r => r.length) };
     }
     if (draft && open && !menu) {   // the draft is in the card: row 1 = send-on-confirm, row 2 = later and the rest
-      const sendRow: Button[] = [...(whole ? [{ text: S.send_btn, callback_data: callbackData(item.short, 'send_draft'), style: 'success' } as Button] : []), { text: S.fix_btn, callback_data: callbackData(item.short, 'fix_draft') }, { text: S.not_needed, callback_data: callbackData(item.short, 'dm') }];
+      const sendRow: Button[] = [...(whole ? [{ text: S.send_btn, callback_data: callbackData(item.short, 'send_draft'), style: 'success' } as Button] : []), ...fixer, { text: S.not_needed, callback_data: callbackData(item.short, 'dm', rev) }];
       const later = g[0].find(b => 'callback_data' in b && b.callback_data.endsWith(':snooze_menu'));
       return { inline_keyboard: [sendRow, [...(later ? [later] : []), ...extras.slice(0, 2)]].filter(r => r.length) };
     }
@@ -126,7 +128,7 @@ function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number
   if (draft && !menu && ['new', 'shown'].includes(item.state)) {   // send on confirm: the draft is IN the card; two taps, the second names the recipient
     if (ph === 'confirm') return confirmKeyboard(item, draft, whole);
     if (ph === 'sending') return { inline_keyboard: [] };
-    rows.push([...(whole ? [{ text: S.send_btn, callback_data: callbackData(item.short, 'send_draft'), style: 'success' } as Button] : []), { text: S.fix_btn, callback_data: callbackData(item.short, 'fix_draft') }, { text: S.not_needed, callback_data: callbackData(item.short, 'drop') }]);
+    rows.push([...(whole ? [{ text: S.send_btn, callback_data: callbackData(item.short, 'send_draft'), style: 'success' } as Button] : []), ...fixer, { text: S.not_needed, callback_data: callbackData(item.short, 'drop', rev) }]);
   }
   if (menu) rows.push(snoozeRow);
   else {
@@ -209,7 +211,7 @@ function cardView(item: Item, now: number, tz: string): View {
     const sectioned = /^\s*(\*\*|#{1,4} |[-*•] |\d+[.)] )/m.test(item.body) || /\n-{3,}\n/.test(item.body);
     if (!sectioned && item.body.trim().length > 300) return pmOk(foldedProse(item.title, item.body));   // a paragraph: 300 characters, the rest collapsed
     const d = digestViews(item.title, item.body, p.links);
-    return pmOk(d);
+    return fits(d) ? pmOk(d) : { html: d.html, text: `${item.title}\n\n${item.body.trim()}` };   // the layout repeats section names and links: when that is what does not fit, the text as it was written does
   }
   const meta = [p.source_label, tail].filter(Boolean).join(' · ');
   const dv = draftView(item, tz) ?? replyView(item);

@@ -5,6 +5,7 @@ import type { ItemEvent } from './replies.ts';
 import { depth, enqueue, getEvent, requestStop, type QEvent } from './queue.ts';
 import { getSession, listSessions, newSession, recordMsg, resolveSession, setTarget, targetOf, touch, type Session } from './sessions.ts';
 import { getSetting, pausedUntil, putSetting } from './settings.ts';
+import { cardRev } from './grammar.ts';
 import { applyUnwork, getItem } from './store.ts';
 
 export const MAX_FILE = 20 * 1024 * 1024;   // what the Bot API lets a bot download
@@ -30,6 +31,12 @@ export function filesOf(m: TgMsg): { files: QEvent['files']; unsupported: string
   return { files, unsupported };
 }
 
+/** The files the runner can fetch, and a line to the owner about each one it cannot. */
+export function fetchable(all: QEvent['files'], unsupported: string[] = []): { files: QEvent['files']; refusals: string[] } {
+  const big = (f: QEvent['files'][number]) => (f.size ?? 0) > MAX_FILE;
+  return { files: all.filter(f => !big(f)), refusals: [...unsupported.map(k => t('unsupportedMedia', { kind: k })), ...all.filter(big).map(f => t('fileTooBig', { name: f.name ?? f.kind }))] };
+}
+
 export interface Inbound { userId: number; messageId: number; text: string; replyTo?: number; quoted?: string; files: QEvent['files']; unsupported?: string[];
   /** The update this message came in (queue.ts), and the event it already became when Telegram delivers it again. */
   updateKey?: string; queued?: QEvent | null }
@@ -40,8 +47,7 @@ const hm = (tz: string, epoch: number) => new Intl.DateTimeFormat('en-GB', { tim
 export async function inbound(env: { DB: D1Database }, m: Inbound, now: number, tz: string): Promise<Outcome> {
   const first = m.queued?.session_id ? await getSession(env.DB, m.queued.session_id) : null;   // delivered again: the message stays in the session its event is in, also after a /new
   const { session, created } = first ? { session: first, created: false } : await resolveSession(env.DB, m.userId, { replyTo: m.replyTo }, now, tz);
-  const refusals = (m.unsupported ?? []).map(k => t('unsupportedMedia', { kind: k }));
-  const files = m.files.filter(f => { const big = (f.size ?? 0) > MAX_FILE; if (big) refusals.push(t('fileTooBig', { name: f.name ?? f.kind })); return !big; });
+  const { files, refusals } = fetchable(m.files, m.unsupported);
   await recordMsg(env.DB, m.userId, m.messageId, session.id);   // your message too: a reply to it continues the session
   await touch(env.DB, session.id, now);
   const text = m.text.trim();
@@ -68,8 +74,9 @@ const sealed = (s: string) => s.split(QUOTE_CLOSE).join('[marker removed]');
 export async function queueItemEvent(db: D1Database, owner: number, e: ItemEvent, priority: number, tz: string, now = Date.now(), updateKey?: string): Promise<boolean> {
   const { session } = await resolveSession(db, owner, {}, now, tz);
   const quoted = e.quoted ? `\n\n${QUOTE_OPEN}\n${sealed(e.quoted)}\n${QUOTE_CLOSE}` : '';
+  const card = e.item && !e.item.rev ? await getItem(db, owner, e.item.id) : null;   // an extension's job names the card only
   const text = `${e.text}${quoted}${e.item ? `\n\n${t('itemRule')}` : ''}`;
-  await enqueue(db, { user_id: owner, session_id: session.id, text, priority, reply_to: e.id < 2_000_000_000 ? e.id : null, item_id: e.item?.id, action: e.action ?? 'reply', update_key: updateKey }, now);
+  await enqueue(db, { user_id: owner, session_id: session.id, text, files: e.files, priority, item_rev: e.item?.rev ?? (card ? cardRev(card) : undefined), reply_to: e.id < 2_000_000_000 ? e.id : null, item_id: e.item?.id, action: e.action ?? 'reply', update_key: updateKey }, now);
   if (!updateKey || !e.item || await db.prepare("SELECT 1 AS x FROM events WHERE user_id = ? AND item_id = ? AND status IN ('queued','running')").bind(owner, e.item.id).first()) return false;
   const item = await getItem(db, owner, e.item.id);
   return !!item && await applyUnwork(db, item, now, 'bot');

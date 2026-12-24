@@ -81,7 +81,7 @@ def test_item_parts_title_is_the_first_line_and_a_short_text_is_one_item():
 def test_a_long_text_becomes_continued_parts_and_loses_nothing():
     paras = [f"paragraph {i} " + "x" * 5000 for i in range(14)]  # ~70k chars
     parts = bs.item_parts("Title\n" + "\n\n".join(paras), "d", "digest")
-    assert [p["id"] for p in parts][:3] == ["d", "d.2", "d.3"] and len(parts) == 3
+    assert [p["id"] for p in parts][:3] == ["d", "d.2", "d.3"]
     assert parts[1]["title"] == "Title (part 2)"
     assert all(len(p["body"]) <= bs.ITEM_BODY_LIMIT for p in parts)
     assert "".join(p["body"] for p in parts).count("paragraph") == 14
@@ -195,3 +195,19 @@ def test_a_denied_heading_drops_its_section_and_a_denied_title_refuses(tmp_path,
     with pytest.raises(SystemExit, match="filtered"):   # and it does not slip out through the fallback path
         run(["--key", "acme-report"], "hello")
     assert len(sent) == 1
+
+
+def test_every_part_of_a_long_note_is_posted_and_fits_one_message(monkeypatch):
+    sent = []
+
+    def post(path, body):
+        sent.append(body)
+        return {"message_id": 100 + len(sent)}
+
+    monkeypatch.setattr(bs, "post", post)
+    text = "\U0001f600" * 150 + "\n" + "\n".join(f"{n} \U0001f600 some words" for n in range(700))
+    assert bs.put_items(bs.item_parts(text, "k", "digest")) == 101
+    assert len(sent) > 2 and [b["id"] for b in sent] == ["k", *(f"k.{n}" for n in range(2, len(sent) + 1))]
+    assert [b.get("parts") for b in sent] == [len(sent)] + [None] * (len(sent) - 1)
+    assert "\n".join(b["body"] for b in sent).split() == text.split("\n", 1)[1].split()
+    assert all(bs.u16(b["title"]) + bs.u16(b["body"]) + 2 <= 4000 for b in sent)

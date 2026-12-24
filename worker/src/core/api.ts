@@ -2,7 +2,7 @@
 import { ACTIONS, KINDS, URGENCIES, type CustomAction, type Incoming, type Kind, type Urgency } from './contract.ts';
 import type { Env } from './env.ts';
 import { reconcile } from './reconcile.ts';
-import { supersede } from './streams.ts';
+import { dropParts, supersede } from './streams.ts';
 import { digestLinks } from './digest.ts';
 import { parseMeta, parseRoll } from './roll.ts';
 import { applyAction, applyExpire, applyUnwork, getItem, itemLog, listItems, setDetail, setUrgency, upsertItem } from './store.ts';
@@ -74,7 +74,7 @@ export async function itemsRoute(req: Request, u: URL, env: Env, tg: Tg, tz: str
     return json(items.map(({ short: _s, rendered_hash: _r, ...i }) => i));
   }
   if (req.method === 'POST' && u.pathname === '/items') {
-    const inc = await parseIncoming(await req.json().catch(() => null), owner);
+    const raw = await req.json().catch(() => null) as { parts?: unknown } | null, inc = await parseIncoming(raw, owner);
     if (typeof inc === 'string') return json({ error: inc }, 400);
     if (inc.kind === 'digest' || inc.kind === 'inbox') {   // keep every link a digest ever carried, so a re-listed item (e.g. moved to a "hanging" section) still renders it
       const prev = await getItem(env.DB, owner, inc.id);
@@ -84,7 +84,8 @@ export async function itemsRoute(req: Request, u: URL, env: Env, tg: Tg, tz: str
     const r = await upsertItem(env.DB, owner, inc, now, 'job');
     let errors: string[] = [];
     if (r.kind === 'insert') await supersede(env.DB, owner, inc.id, now);   // a new note of a stream closes the earlier ones before the render
-    if (r.kind !== 'touch') errors = (await reconcile(env.DB, tg, owner, now, tz, sleep)).errors;
+    const dropped = Number.isInteger(raw?.parts) && (inc.kind === 'digest' || inc.kind === 'inbox') ? await dropParts(env.DB, owner, inc.id, raw!.parts as number, now) : 0;
+    if (r.kind !== 'touch' || dropped) errors = (await reconcile(env.DB, tg, owner, now, tz, sleep)).errors;
     const item = await getItem(env.DB, owner, inc.id);
     return json({ id: inc.id, result: r.kind, state: item?.state, message_id: item?.tg_message_id ?? null, render_errors: errors });
   }
