@@ -39,6 +39,8 @@ GENERIC=(
 HISTORY_FINE='1[0-9]{9}[,}) ]|0{10}|0123456789|^(\+\+\+|---) '
 # One address, never a line: a fine address says nothing about what stands next to it.
 ALLOW_EMAIL='(noreply|no-reply)@|@example\.(com|org)$|@users\.noreply\.github\.com$'
+# GitHub's private address, <account id>+<login>@users.noreply.github.com, in author lines and Co-authored-by trailers. Only the id is fine, and only there.
+GITHUB_ID='(^|[^A-Za-z0-9._%+:-])[0-9]+\+([A-Za-z0-9_-]+(\[bot\])?@users\.noreply\.github\.com)'
 # Commits already public whose author address is not a noreply one. History is not rewritten (tags are public);
 # each entry is a short hash, and the identity check below keeps the list from growing.
 KNOWN_AUTHOR_SLIPS='^(commit )?(21900ef|64eb711) '
@@ -138,6 +140,7 @@ else
 fi
 
 if [ "$HISTORY" = 1 ]; then
+  LC_ALL=C sed -E "s#$GITHUB_ID#\\1\\2#g" "$TMP/history" > "$TMP/no-ids" && mv "$TMP/no-ids" "$TMP/history" || fail "cannot read the history"   # after the personal patterns: one may be such an id
   for re in "${GENERIC[@]}"; do
     in_history "$re"
     if [ "$re" = "$EMAIL" ]; then hist="$({ other_emails < "$TMP/hits"; LC_ALL=C other_emails < "$TMP/hits"; } | LC_ALL=C sort -u | head -3)"

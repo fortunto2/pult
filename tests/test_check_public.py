@@ -201,6 +201,33 @@ def test_a_fine_address_does_not_excuse_the_rest_of_its_line(repo, line):
     assert r.returncode == 1 and "generic (history" in r.stdout
 
 
+ACCOUNT = "1357" + "2468"   # in two pieces too: a number this long is a match
+
+
+def test_history_accepts_the_account_id_in_a_github_noreply_address(repo):
+    """An author line or a trailer of a commit that is already public cannot be edited, so refusing it would block every release after it."""
+    def commit(message, email="dev@example.com"):
+        r = sh(repo, "git", "commit", "-q", "--allow-empty", "-m", message, GIT_AUTHOR_EMAIL=email)
+        assert r.returncode == 0, r.stdout + r.stderr
+        return sh(repo, "scripts/check-public.sh", "--history")
+
+    bot = f"{ACCOUNT}+dependabot[bot]@users.noreply.github.com"
+    r = commit(f"two\n\nCo-authored-by: dev <{ACCOUNT}+dev@users.noreply.github.com>\nCo-authored-by: bot <{bot}>", f"{ACCOUNT}+dev@users.noreply.github.com")
+    assert r.returncode == 0, r.stdout + r.stderr
+    scrub = repo.parent / "ids.txt"
+    scrub.write_text(ACCOUNT + "\n")
+    r = sh(repo, "scripts/check-public.sh", "--history", PULT_SCRUB_FILE=str(scrub))
+    assert r.returncode == 1 and "personal (history)" in r.stdout
+    r = commit(f"chat {ACCOUNT}, by <{ACCOUNT}+dev@users.noreply.github.com>")
+    assert r.returncode == 1 and "generic (history" in r.stdout
+
+
+@pytest.mark.parametrize("secret", ["ghp_" + "0a1b2c3d4e" * 3, "ghp_" + "0a1b2" * 5 + "12345"], ids=["ends in a letter", "ends in digits, like an id"])
+def test_history_still_finds_a_token_glued_to_a_noreply_address(repo, secret):
+    assert sh(repo, "git", "commit", "-q", "--allow-empty", "-m", f"by {secret}+dev@users.noreply.github.com").returncode == 0
+    assert sh(repo, "scripts/check-public.sh", "--history").returncode == 1
+
+
 @pytest.mark.parametrize("locale", ["C", "en_US.UTF-8"])
 @pytest.mark.parametrize("body", BINARY.values(), ids=BINARY.keys())
 def test_history_reads_binary_files_too(repo, body, locale):
