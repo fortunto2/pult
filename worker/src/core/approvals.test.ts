@@ -95,6 +95,41 @@ test('the settlement itself checks the question: a swap between the read and the
   assert.ok(!(await itemLog(db, OWNER, 'q:1')).some(l => String(l.note).startsWith('answer:')));
 });
 
+/** `then` happens right after the next read of a card by its id and before the reader's write. */
+const afterRead = (db: D1Database, then: () => Promise<unknown>) => {
+  const prepare = db.prepare.bind(db);
+  db.prepare = ((sql: string) => {
+    if (sql !== 'SELECT * FROM items WHERE user_id = ? AND id = ?') return prepare(sql);
+    db.prepare = prepare;
+    return { bind: (...a: unknown[]) => ({ first: async () => { const row = await prepare(sql).bind(...a).first(); await then(); return row; } }) };
+  }) as never;
+};
+test('a job that read the question before it was answered never puts its new question under that answer', async () => {
+  const run = async (next: unknown) => {
+    const { db, post, press, button, get } = await setup();
+    await post(ask([YES, NO]));
+    const yes = button('Yes');
+    afterRead(db, () => press(yes));
+    const result = (await post(next, T0 + 2 * MIN)).result, it = await get('q:1');
+    assert.ok((await itemLog(db, OWNER, 'q:1')).some(l => l.note === 'answer:yes'), 'the answer was given');
+    return { result, state: it.state, title: it.title, payload: it.payload as any };
+  };
+  const other = await run(ask([YES, NO], 'Delete the domain?'));
+  assert.deepEqual([other.result, other.state, other.title, other.payload.answer], ['reopen', 'shown', 'Delete the domain?', undefined], 'the new question is asked');
+  const same = await run(ask([NO, YES]));   // the same content hash: only meta changed
+  assert.deepEqual([same.result, same.state, same.payload.answer, same.payload.meta.answers], ['touch', 'done', 'yes', [YES, NO]], 'the answer stays with its own question');
+});
+
+test('a draft attached while a job re-posts the card is not lost', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  afterRead(r.db, () => attach(r, 'gmail:1', mail()));
+  assert.equal((await r.post({ ...mailCard, body: 'They asked twice.' }, T0 + MIN)).result, 'update');
+  const it = await r.get('gmail:1');
+  assert.deepEqual([it.body, (it.payload as any).draft.id], ['They asked twice.', 'r-1']);
+  assert.equal((await itemLog(r.db, OWNER, 'gmail:1')).filter(l => l.note === 'content changed').length, 1, 'the write that lost is not in the history');
+});
+
 test('a custom button runs the instruction it was drawn with or nothing; without a revision only on a card that never changed', async () => {
   const { events, post, press, button, get } = await setup();
   const card = (...labels: string[]) => ({ id: 'mail:1', title: 'Offer', custom_actions: labels.map(label => ({ label, instruction: `${label} it` })) });

@@ -34,17 +34,20 @@ export async function listItems(db: D1Database, userId: number, f: { state?: str
 }
 
 // Content only for an in-place update; a reopen also restarts the life of the item. Never the message fields: the renderer owns those.
+// `changes() > 0`: only when the conditional update and its log row right before it in the batch went through.
 const writeAll = (db: D1Database, i: Item, reopen: boolean) =>
   db.prepare(`UPDATE items SET kind=?, urgency=?, last_seen=?, source=?, title=?, body=?, actions=?, payload=?, origin_user=?, loud=?, custom=?
     ${reopen ? ", state='new', first_seen=?, shown_at=NULL, snooze_until=NULL, closed_at=NULL, working=NULL, expires_at=?, loud_sent_at=NULL, folded_at=NULL, msg_state=CASE WHEN msg_state='gone' THEN 'none' ELSE msg_state END, tg_message_id=CASE WHEN msg_state='gone' THEN NULL ELSE tg_message_id END" : ''}
-    WHERE user_id=? AND id=? AND hash=?`)
+    WHERE user_id=? AND id=? AND hash=? AND changes() > 0`)
     .bind(i.kind, i.urgency, i.last_seen, i.source, i.title, i.body, JSON.stringify(i.actions), J(i.payload), i.origin_user, i.loud ? 1 : 0, JSON.stringify(i.custom),
       ...(reopen ? [i.first_seen, i.expires_at] : []), i.user_id, i.id, i.hash);
 
-/** Insert / touch / update / reopen. Returns what happened so the caller knows whether to render. */
+/** Insert / touch / update / reopen. Returns what happened so the caller knows whether to render. A write holds only for the card as it was read (state, content, payload): when the owner answered it
+ *  or a draft arrived in between, it is read again, so an answer to the old question never lands on the new one. Throws when the card changes on every try. */
 export async function upsertItem(db: D1Database, userId: number, inc: Incoming, now: number, by = 'job'): Promise<UpsertResult> {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const existing = await getItem(db, userId, inc.id);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const row = await db.prepare('SELECT * FROM items WHERE user_id = ? AND id = ?').bind(userId, inc.id).first<Row>(), existing = row && rowToItem(row);
+    const asRead = [userId, inc.id, row?.hash ?? null, row?.state ?? null, row?.payload ?? null];
     const r = upsert(existing, inc, userId, now, by);
     const i = r.item;
     if (r.kind === 'insert') {
@@ -60,17 +63,18 @@ export async function upsertItem(db: D1Database, userId: number, inc: Incoming, 
       const metaNow = JSON.stringify(((existing?.payload ?? {}) as { meta?: unknown }).meta ?? null), metaNew = JSON.stringify(((inc.payload ?? {}) as { meta?: unknown }).meta ?? null);
       if (existing && (existing.state === 'new' || existing.state === 'shown') && metaNew !== 'null' && metaNow !== metaNew) {
         const merged = { ...((existing.payload ?? {}) as object), meta: (inc.payload as { meta: unknown }).meta };
-        await db.prepare('UPDATE items SET last_seen = ?, payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ?').bind(now, JSON.stringify(merged), userId, i.id).run();
+        const w = await db.prepare('UPDATE items SET last_seen = ?, payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ? AND hash = ? AND state = ? AND payload IS ?').bind(now, JSON.stringify(merged), ...asRead).run();
+        if (!w.meta.changes) continue;
         return { ...r, kind: 'update' };
       }
       await db.prepare('UPDATE items SET last_seen = ? WHERE user_id = ? AND id = ?').bind(now, userId, i.id).run(); return r;
     }
-    // update / reopen: CAS on the old hash, so two writers do not both log
-    const cas = db.prepare('UPDATE items SET hash = ? WHERE user_id = ? AND id = ? AND hash = ?').bind(i.hash, userId, i.id, existing!.hash);
+    // update / reopen: CAS on the card as it was read, so two writers do not both log
+    const cas = db.prepare('UPDATE items SET hash = ? WHERE user_id = ? AND id = ? AND hash = ? AND state = ? AND payload IS ?').bind(i.hash, ...asRead);
     const res = await db.batch([cas, logStmt(db, r.log!), writeAll(db, i, r.kind === 'reopen')]);
     if (res[0].meta.changes) return r;
   }
-  return upsert(await getItem(db, userId, inc.id), inc, userId, now, by);  // second racer: same content already written
+  throw new Error(`item ${inc.id} keeps changing, not written`);
 }
 
 /** A state action from a button or a job. Null when nothing changed (double press, closed, not allowed). */
