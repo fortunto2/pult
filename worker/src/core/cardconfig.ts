@@ -27,7 +27,9 @@ export interface CardConfig {
   /** extra button rows under a card (a standup's energy row, for example). */
   extraRows?(item: Item, o: { menu: boolean | 'pick' | 'drop'; calm: boolean }): Button[][];
   /** a button whose action is not a plain state change (tier draft or task): return the toast, or null when this deployment does not handle it. */
-  onAction?(c: { db: D1Database; tg: Tg; item: Item; action: string; now: number; tz: string; owner: number; name: string; enqueue?: (e: ItemEvent) => Promise<void> }): Promise<string | null>;
+  onAction?(c: { db: D1Database; tg: Tg; item: Item; action: string; now: number; tz: string; owner: number; name: string;
+    /** `op` names this job among the jobs of one press, the same on every delivery of it. Without it the job is known by its action and text. */
+    enqueue?: (e: ItemEvent, op?: string) => Promise<void> }): Promise<string | null>;
   /** last word on the ops of one render (a rest period holds sends back). */
   filterOps?(db: D1Database, userId: number, ops: Op[], now: number, tz: string): Promise<Op[]>;
   /** daily cap of cards on today/now that a waking card may join (default 5); a protected day may lower it. */

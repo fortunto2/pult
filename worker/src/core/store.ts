@@ -12,9 +12,14 @@ export function rowToItem(r: Row): Item {
     working: (r.working as string | null) ?? null, custom: r.custom ? JSON.parse(String(r.custom)) : [] };
 }
 
-const logStmt = (db: D1Database, l: LogRow) =>
-  db.prepare('INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) SELECT ?,?,?,?,?,?,? WHERE changes() > 0')
-    .bind(l.user_id, l.item_id, l.at, l.from_state, l.to_state, l.by, l.note);
+const logStmt = (db: D1Database, l: LogRow, updateKey?: string) =>
+  db.prepare('INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note, update_key) SELECT ?,?,?,?,?,?,?,? WHERE changes() > 0')
+    .bind(l.user_id, l.item_id, l.at, l.from_state, l.to_state, l.by, l.note, updateKey ?? null);
+// The Telegram update of a tap is stored with the change it made, in the same batch: delivered again, it changes nothing, also when the card is open again by then.
+const ONCE = ' AND NOT EXISTS (SELECT 1 FROM item_log WHERE update_key = ?)';
+export const tapDone = async (db: D1Database, updateKey: string): Promise<boolean> => !!(await db.prepare('SELECT 1 AS x FROM item_log WHERE update_key = ?').bind(updateKey).first());
+/** The SET of a write that touches only these keys of the payload (bind each value as JSON): what somebody else wrote next to them since the read stays, an answered question about a mail above all. */
+export const setKeys = (keys: string[]) => `payload = json_set(COALESCE(payload, '{}')${keys.map(k => `, '$.${k}', json(?)`).join('')})`;
 
 export async function getItem(db: D1Database, userId: number, id: string): Promise<Item | null> {
   const r = await db.prepare('SELECT * FROM items WHERE user_id = ? AND id = ?').bind(userId, id).first<Row>();
@@ -78,13 +83,13 @@ export async function upsertItem(db: D1Database, userId: number, inc: Incoming, 
 }
 
 /** A state action from a button or a job. Null when nothing changed (double press, closed, not allowed). */
-export async function applyAction(db: D1Database, item: Item, action: string, now: number, by: string, tz?: string): Promise<Item | null> {
+export async function applyAction(db: D1Database, item: Item, action: string, now: number, by: string, tz?: string, updateKey?: string): Promise<Item | null> {
   const t = transition(item, action, now, by, tz);
   if (!t) return null;
   const res = await db.batch([
-    db.prepare('UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL WHERE user_id = ? AND id = ? AND state = ?')
-      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, item.user_id, item.id, item.state),
-    logStmt(db, t.log),
+    db.prepare(`UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL WHERE user_id = ? AND id = ? AND state = ?${updateKey ? ONCE : ''}`)
+      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, item.user_id, item.id, item.state, ...(updateKey ? [updateKey] : [])),
+    logStmt(db, t.log, updateKey),
   ]);
   return res[0].meta.changes ? t.item : null;
 }
@@ -190,6 +195,10 @@ export async function markedBy(db: D1Database, item: Item, note: string, updateK
   return !!r?.note.endsWith(` [${updateKey}]`);
 }
 
+/** The card was marked «working» with this `updateKey` at some time, whatever happened to it since. */
+export const markedOnce = async (db: D1Database, item: Item, updateKey: string): Promise<boolean> =>
+  !!(await db.prepare('SELECT 1 AS x FROM item_log WHERE user_id = ? AND item_id = ? AND substr(note, ?) = ? LIMIT 1').bind(item.user_id, item.id, -(updateKey.length + 3), ` [${updateKey}]`).first());
+
 export async function applyUnwork(db: D1Database, item: Item, now: number, by: string): Promise<boolean> {
   const u = unwork(item, now, by);
   if (!u) return false;
@@ -202,9 +211,8 @@ export async function applyUnwork(db: D1Database, item: Item, now: number, by: s
 
 /** The expanded section of a card (the "More" button): kept in the payload, outside the content hash, so it never reopens or re-sends the card. */
 export async function setDetail(db: D1Database, item: Item, text: string, now: number, by: string): Promise<boolean> {
-  const payload = { ...((item.payload ?? {}) as Record<string, unknown>), detail: text.slice(0, 1500) };
   const res = await db.batch([
-    db.prepare('UPDATE items SET payload = ? WHERE user_id = ? AND id = ?').bind(JSON.stringify(payload), item.user_id, item.id),
+    db.prepare(`UPDATE items SET ${setKeys(['detail'])} WHERE user_id = ? AND id = ?`).bind(JSON.stringify(text.slice(0, 1500)), item.user_id, item.id),
     logStmt(db, { user_id: item.user_id, item_id: item.id, at: now, from_state: item.state, to_state: item.state, by, note: `detail: ${text.slice(0, 80)}` }),
   ]);
   return res[0].meta.changes > 0;
@@ -284,31 +292,43 @@ export async function setUrgency(db: D1Database, item: Item, urgency: string, no
 // --- the button grammar: direct transitions, payload flags for the collapsed line ---
 const draftIn = (payload: unknown) => JSON.stringify((payload as { draft?: unknown } | null)?.draft ?? null);
 /** Null when the card moved on: another state, or not the question (its revision) and draft `item` was read with. The UPDATE itself is conditional on the exact content that was compared. */
-export async function applySettle(db: D1Database, item: Item, t: { item: Item; log: LogRow }, ui: Record<string, unknown> = {}): Promise<Item | null> {
+export async function applySettle(db: D1Database, item: Item, t: { item: Item; log: LogRow }, ui: Record<string, unknown> = {}, updateKey?: string): Promise<Item | null> {
   const cur = await db.prepare('SELECT hash, payload FROM items WHERE user_id = ? AND id = ?').bind(item.user_id, item.id).first<{ hash: string; payload: string | null }>();
   if (!cur || cardRev({ ...item, hash: cur.hash, payload: cur.payload ? JSON.parse(cur.payload) : null }) !== cardRev(item)
     || draftIn(cur.payload ? JSON.parse(cur.payload) : null) !== draftIn(item.payload)) return null;
   const payload = { ...((cur.payload ? JSON.parse(cur.payload) : {}) as Record<string, unknown>), ...ui };
   const res = await db.batch([
-    db.prepare('UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL, payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = ? AND hash = ? AND payload IS ?')
-      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, JSON.stringify(payload), item.user_id, item.id, item.state, cur.hash, cur.payload),
-    logStmt(db, t.log),
+    db.prepare(`UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL, payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = ? AND hash = ? AND payload IS ?${updateKey ? ONCE : ''}`)
+      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, JSON.stringify(payload), item.user_id, item.id, item.state, cur.hash, cur.payload, ...(updateKey ? [updateKey] : [])),
+    logStmt(db, t.log, updateKey),
   ]);
   return res[0].meta.changes ? { ...t.item, payload } : null;
 }
-export async function lastLog(db: D1Database, item: Item): Promise<LogRow | null> {
-  return db.prepare('SELECT user_id, item_id, at, from_state, to_state, by, note FROM item_log WHERE user_id = ? AND item_id = ? ORDER BY rowid DESC LIMIT 1').bind(item.user_id, item.id).first<LogRow>();
+export async function lastLog(db: D1Database, item: Item): Promise<(LogRow & { n: number }) | null> {
+  return db.prepare('SELECT n, user_id, item_id, at, from_state, to_state, by, note FROM item_log WHERE user_id = ? AND item_id = ? ORDER BY n DESC LIMIT 1').bind(item.user_id, item.id).first<LogRow & { n: number }>();
+}
+/** Takes back the transition `u` was made from, log row `n`: nothing when anything was logged on the card after it. */
+export async function applyUndo(db: D1Database, item: Item, u: { item: Item; log: LogRow }, n: number, updateKey?: string): Promise<boolean> {
+  const res = await db.batch([
+    db.prepare(`UPDATE items SET state = ?, snooze_until = NULL, closed_at = NULL, working = NULL, msg_state = CASE WHEN msg_state = 'collapsed' THEN 'live' ELSE msg_state END,
+      payload = json_remove(COALESCE(payload, '{}'), '$.ui_undo', '$.ui_effort', '$.drop_reason', '$.answer', '$.answer_label'), rendered_hash = NULL
+      WHERE user_id = ? AND id = ? AND state = ? AND (SELECT MAX(n) FROM item_log WHERE user_id = items.user_id AND item_id = items.id) = ?${updateKey ? ONCE : ''}`)
+      .bind(u.item.state, item.user_id, item.id, item.state, n, ...(updateKey ? [updateKey] : [])),
+    logStmt(db, u.log, updateKey),
+  ]);
+  return res[0].meta.changes > 0;
 }
 /** Flags the collapsed line reads (undo until, effort window, the effort answer); the message is edited on the next reconcile. */
 export async function setUi(db: D1Database, item: Item, ui: Record<string, unknown>): Promise<void> {
-  const payload = { ...((item.payload ?? {}) as Record<string, unknown>), ...ui };
-  await db.prepare('UPDATE items SET payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ?').bind(JSON.stringify(payload), item.user_id, item.id).run();
+  await db.prepare(`UPDATE items SET ${setKeys(Object.keys(ui))}, rendered_hash = NULL WHERE user_id = ? AND id = ?`).bind(...Object.values(ui).map(v => JSON.stringify(v)), item.user_id, item.id).run();
 }
-/** Recent drops, answers, snoozes and effort answers of this user, without those he took back: a job turns them into check-ins and a mute list. An undo takes back the last change of state before it. */
+/** Recent drops, answers, snoozes and effort answers of this user, without those he took back: a job turns them into check-ins and a mute list. An undo takes back the last change of state before it.
+ *  The title and payload are the card's current ones, so an answer is left out once the card was reopened with another question. */
 export async function recentTaps(db: D1Database, userId: number, since: number): Promise<{ id: string; kind: string; at: number; note: string; title: string; source: string | null; urgency: string; payload: string | null }[]> {
   return (await db.prepare(`SELECT l.item_id AS id, i.kind AS kind, l.at AS at, l.note AS note, i.title AS title, i.source AS source, i.urgency AS urgency, i.payload AS payload FROM item_log l JOIN items i ON i.user_id = l.user_id AND i.id = l.item_id
     WHERE l.user_id = ? AND l.at >= ? AND (l.note LIKE 'drop:%' OR l.note LIKE 'answer:%' OR l.note LIKE 'effort:%' OR l.note LIKE 'snooze:%')
       AND NOT EXISTS (SELECT 1 FROM item_log u WHERE u.user_id = l.user_id AND u.item_id = l.item_id AND u.n > l.n AND u.note = 'undo'
         AND NOT EXISTS (SELECT 1 FROM item_log m WHERE m.user_id = l.user_id AND m.item_id = l.item_id AND m.n > l.n AND m.n < u.n AND m.from_state IS NOT m.to_state))
+      AND NOT (l.note LIKE 'answer:%' AND EXISTS (SELECT 1 FROM item_log q WHERE q.user_id = l.user_id AND q.item_id = l.item_id AND q.n > l.n AND q.note LIKE 'reopened: %'))
     ORDER BY l.at LIMIT 500`).bind(userId, since).all()).results as never;
 }

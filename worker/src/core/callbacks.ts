@@ -3,7 +3,7 @@
 import { ACTIONS } from './contract.ts';
 import { cards } from './cardconfig.ts';
 import { DEFAULT_SENDS_PER_DAY, draftOf, finishSend, phaseOf, tapCancel, tapConfirm, tapSend } from './drafts.ts';
-import { cardRev } from './grammar.ts';
+import { cardRev, digest14 } from './grammar.ts';
 import { canReply, keyboard, renderKey, sendable, textIsCurrent, REVEAL, STALE, SNOOZE_BACK, SNOOZE_MENU } from './render.ts';
 import { eventByUpdate } from './queue.ts';
 import { reconcile } from './reconcile.ts';
@@ -11,7 +11,7 @@ import { firstFreeDay } from './protected.ts';
 import { deadlineToast, grammarTap, isGrammarTap } from './taps.ts';
 import { deadlineOf } from './fsm.ts';
 import { buttonEvent, replyDraftEvent, type ItemEvent } from './replies.ts';
-import { applyAction, getByShort, markedBy, neverChanged, revealHeld, unfoldStale } from './store.ts';
+import { applyAction, getByShort, markedBy, neverChanged, revealHeld, tapDone, unfoldStale } from './store.ts';
 import { S, t } from './strings.ts';
 import type { Tg } from './tg.ts';
 
@@ -28,7 +28,7 @@ export interface CallbackOpts {
 }
 
 export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: { fromId: number; data: string; queryId: string; name?: string }, now: number, tz: string,
-                                     sleep?: (ms: number) => Promise<void>, enqueue?: (e: ItemEvent) => Promise<void>, opts: CallbackOpts = {}): Promise<string | null> {
+                                     sleep?: (ms: number) => Promise<void>, enqueue?: (e: ItemEvent, op?: string) => Promise<void>, opts: CallbackOpts = {}): Promise<string | null> {
   if (q.fromId !== owner) return null;  // anyone else: dropped, not even a toast
   const sessions = opts.sessions !== false;
   const answer = async (text: string) => { await tg.answerCallback(q.queryId, text).catch(() => undefined); return text; };
@@ -37,6 +37,11 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
   const [, short, rev, action] = m;
   const item = await getByShort(db, owner, short);
   if (!item) return answer(S.already_handled);
+  if (opts.updateKey && await tapDone(db, opts.updateKey)) {   // Telegram delivers this press again and it has done its work: he may have taken it back or answered otherwise since
+    const text = await answer(S.already_handled);
+    await reconcile(db, tg, owner, now, tz, sleep);
+    return text;
+  }
   // An answer or a custom button is a position in a list the card may have replaced since. Without a revision (drawn before buttons had one) an answer proves nothing, a custom button only on a card that never changed.
   const known = rev ? rev === cardRev(item) : !/^(?:a[0-2]|c[1-3])$/.test(action) || (action[0] === 'c' && await neverChanged(db, item));
   if (!known) {
@@ -62,7 +67,11 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
     const tap = action === 'send_draft' ? await tapSend(db, item, now) : action === 'sn' ? await tapCancel(db, item, now) : await tapConfirm(db, item, sy![1], now, tz, opts.sendCap ?? DEFAULT_SENDS_PER_DAY);
     if (tap.event && enqueue) {
       try { await enqueue({ id: now, at: now, text: `send_draft ${tap.event.row}`, quoted: '', from: { id: owner, name: who.name }, action: 'send_draft', item: { id: item.id, kind: item.kind, title: item.title } }); }
-      catch { await finishSend(db, tap.event.row, { state: 'failed', reason: S.queue_failed }, now, tz); tap.toast = S.queue_failed; }
+      catch (e) {   // the insert may have gone through all the same: only a job that is not there is a failure; when that cannot be told either, the card stays on «Sending…» and the hourly tick decides
+        console.error('queueing a send failed', e);
+        const job = opts.updateKey ? await eventByUpdate(db, opts.updateKey).catch(() => undefined) : null;
+        if (job === null && (await finishSend(db, tap.event.row, { state: 'failed', reason: S.queue_failed }, now, tz, { state: 'queued', updated_at: now })).ok) tap.toast = S.queue_failed;
+      }
     }
     const text = await answer(tap.toast);
     if (tap.render) await reconcile(db, tg, owner, now, tz, sleep);
@@ -99,7 +108,7 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
     return text;
   }
   if (isGrammarTap(action)) {   // the button grammar
-    const r = await grammarTap({ db, tg, chatId: owner, now, tz, by: `user:${owner}` }, item, action);
+    const r = await grammarTap({ db, tg, chatId: owner, now, tz, by: `user:${owner}`, updateKey: opts.updateKey }, item, action);
     const text = await answer(r!.toast);
     if (r!.changed) await reconcile(db, tg, owner, now, tz, sleep);
     return text;
@@ -117,10 +126,16 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
   const def = ACTIONS[action];
   if (!def || !item.actions.includes(action)) return answer(S.not_allowed);
   if (def.tier !== 'state') {   // draft and task tiers: a deployment's own handler (a deterministic script action queued like a button)
-    const toast = await cards.onAction?.({ db, tg, item, action, now, tz, owner, name: who.name, enqueue });
+    const nth = new Map<string, number>();   // one press may queue several jobs. Each is known by what it is, not by its turn: a handler that skips the job it has already done must not have the next one taken for it
+    const own = enqueue && ((e: ItemEvent, op?: string) => {
+      const what = digest14(JSON.stringify([e.action, e.item?.id, e.text])), n = (nth.get(what) ?? 0) + 1;
+      nth.set(what, n);
+      return enqueue(e, op ? `op:${op}` : n > 1 ? `${what}:${n}` : what);
+    });
+    const toast = await cards.onAction?.({ db, tg, item, action, now, tz, owner, name: who.name, enqueue: own });
     return answer(toast ?? S.not_allowed);
   }
-  const next = await applyAction(db, item, action, now, `user:${owner}`, tz);
+  const next = await applyAction(db, item, action, now, `user:${owner}`, tz, opts.updateKey);
   if (!next) { const hard = deadlineOf(item, action, now, tz); return answer(hard ? deadlineToast(hard) : S.already_handled); }
   const text = await answer(S[TOAST[action]] ?? S.toast_done);
   await reconcile(db, tg, owner, now, tz, sleep);

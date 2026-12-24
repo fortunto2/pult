@@ -34,6 +34,9 @@ export const CORE_MIGRATIONS: Migration[] = [
   // The Telegram update an event came from: a redelivered update finds its event instead of queueing a second one. NULL on every older row and on jobs that come from no update, and the index leaves those out.
   { id: 'core:0006_update_key', addColumns: [{ table: 'events', column: 'update_key', ddl: 'TEXT' }],
     sql: ['CREATE UNIQUE INDEX IF NOT EXISTS events_update_key ON events (update_key) WHERE update_key IS NOT NULL'] },
+  // The Telegram update a tap came from, on the log line of the change it made: the same tap delivered again after an Undo changes nothing. NULL on every older line and on changes that come from no update.
+  { id: 'core:0007_log_update_key', addColumns: [{ table: 'item_log', column: 'update_key', ddl: 'TEXT' }],
+    sql: ['CREATE UNIQUE INDEX IF NOT EXISTS item_log_update_key ON item_log (update_key) WHERE update_key IS NOT NULL'] },
   // Later core changes are appended here as `core:NNNN_name`, additive only, and never edit an entry that has shipped.
 ];
 

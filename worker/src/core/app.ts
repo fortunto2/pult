@@ -197,9 +197,8 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
       const unseen = msg?.date === 0 && !marked && /:(?:done|snooze_tomorrow)$/.test(data) && (await getByMessage(env.DB, owner, msg.message_id))?.id !== pressed?.id;
       if (pressed && (unseen || misnumbered(msg as never, data, pressed.title, marked))) { await ctx.answerCallbackQuery({ text: S.tap_outdated }).catch(() => undefined); return; }
       const key = updateKey(ctx, ctx.callbackQuery.id);
-      let nth = 0;   // a deployment's own button may queue several jobs with one press
       await handleCallback(env.DB, tgOf(ctx.api), owner, { fromId: ctx.from.id, data: marked ? data.slice(0, -NUMBERED.length) : data, queryId: ctx.callbackQuery.id, name: ctx.from.first_name },
-        now, tz, undefined, async e => { await queueCard(ctx, e, 1, now, nth++ ? `${key}:${nth}` : key); }, { sendCap: sendCap(env), updateKey: key });
+        now, tz, undefined, async (e, op) => { await queueCard(ctx, e, 1, now, op ? `${key}:${op}` : key); }, { sendCap: sendCap(env), updateKey: key });
     });
     // His message is a turn in a session (reply > the target he chose today > the day's main), queued for the runner.
     b.on('message', onMessage);
@@ -219,7 +218,7 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
       if (r?.forward_origin) files.push(...filesOf(r as never).files);
       // a reply to a card keeps its own flow (card context from the store, "working"), and the turn runs in the day's session
       let viaItem: ItemEvent | null = null;
-      try { if (r && !queued) viaItem = await replyEvent(env.DB, tgOf(ctx.api), { userId: owner, name: m.from.first_name, messageId: r.message_id, text, eventId: m.message_id }, now, tz); }
+      try { if (r && !queued) viaItem = await replyEvent(env.DB, tgOf(ctx.api), { userId: owner, name: m.from.first_name, messageId: r.message_id, text, eventId: m.message_id, updateKey: key }, now, tz); }
       catch (e) {   // it may be a reply to a card: say so and queue nothing, a chat turn has more rights than a card's job
         console.error('reply lookup failed', e);
         await ctx.reply(S.queue_failed, { reply_parameters: { message_id: m.message_id, allow_sending_without_reply: true } }).catch(() => undefined);

@@ -5,6 +5,7 @@ import { createApp } from './app.ts';
 import { cards, resetCards } from './cardconfig.ts';
 import { addActions } from './contract.ts';
 import type { Env } from './env.ts';
+import { confirmToken } from './drafts.ts';
 import { cardRev } from './grammar.ts';
 import { CORE_MIGRATIONS, migrate } from './migrations.ts';
 import { enqueue } from './queue.ts';
@@ -154,4 +155,129 @@ test('core:0006 runs over a queue that already holds repeated jobs, and jobs wit
   await enqueue(db, job, 1);
   assert.deepEqual([await enqueue(db, { ...job, update_key: 'tg:1:1' }, 2), await enqueue(db, { ...job, update_key: 'tg:1:1' }, 3)], [4, 4]);
   assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM events').first<{ n: number }>())!.n, 4);
+});
+
+const api = (e: Env, path: string, body: unknown) => app.fetch(new Request(`https://w.test${path}`, { method: 'POST', headers: { Authorization: 'Bearer k' }, body: JSON.stringify(body) }), e);
+const now = async (e: Env, id = 'mail:1') => (await getItem(e.DB, OWNER, id))!;
+const draft = { account: 'work', id: 'r-1', to: 'Ann <ann@example.com>', cc: '', subject: 'Re: date', body: 'Friday works.', more: 0, attachments: [], hash: 'a'.repeat(64) };
+
+test('a tap delivered again after it was taken back changes nothing, and neither does an Undo delivered again', async () => {
+  const e = env();
+  await api(e, '/items', { id: 'mail:1', title: 'Renew the domain?', actions: ['done', 'snooze_1h'], payload: { meta: { do: 'Decide', answers: [{ label: 'Yes', value: 'yes' }, { label: 'No', value: 'no' }] } } });
+  const it = await now(e), a = (n: number) => callbackData(it.short, `a${n}`, cardRev(it)), state = async () => { const i = await now(e); return [i.state, (i.payload as any).answer]; };
+  const yes = press(900, 'q1', a(0)), undo = press(901, 'q2', callbackData(it.short, 'un'));
+  await hook(e, yes);
+  assert.deepEqual(await state(), ['done', 'yes']);
+  await hook(e, undo);
+  await hook(e, yes);
+  assert.deepEqual(await state(), ['shown', undefined], 'the withdrawn answer does not come back');
+  await hook(e, press(902, 'q3', a(1)));
+  await hook(e, undo);
+  await hook(e, yes);
+  assert.deepEqual(await state(), ['done', 'no'], 'the final answer stands');
+  await hook(e, press(903, 'q4', callbackData(it.short, 'un')));
+  const later = press(904, 'q5', callbackData(it.short, 'snooze_1h'));
+  await hook(e, later);
+  await e.DB.prepare("UPDATE items SET state = 'shown', snooze_until = NULL").run();   // it woke up
+  await hook(e, later);
+  assert.equal((await now(e)).state, 'shown', 'the plain buttons count once too');
+});
+
+test('two deliveries of one answer at the same time, with an Undo between them, are one answer', async () => {
+  const e = env();
+  await api(e, '/items', { id: 'mail:1', title: 'Renew the domain?', payload: { meta: { do: 'Decide', answers: [{ label: 'Yes', value: 'yes' }] } } });
+  const it = await now(e), yes = press(900, 'q1', callbackData(it.short, 'a0', cardRev(it))), batch = e.DB.batch.bind(e.DB);
+  e.DB.batch = (async (l: never[]) => {   // the second delivery has read the open card and is about to write
+    e.DB.batch = batch as never;
+    await hook(e, yes); await hook(e, press(901, 'q2', callbackData(it.short, 'un')));
+    return batch(l);
+  }) as never;
+  await hook(e, yes);
+  assert.equal((await now(e)).state, 'shown');
+});
+
+test('a correction of a draft stays a correction when its job is stored on the second delivery only', async () => {
+  const run = async (between: (e: Env) => Promise<unknown>) => {
+    const e = env(), u = msg(900, 50, 'make it shorter', { reply_to_message: { message_id: 7, date: 1, chat } });
+    await card(e);
+    assert.equal((await api(e, '/items/mail%3A1/draft', draft)).status, 200);
+    failOnce(e, /^INSERT INTO events/);
+    await assert.rejects(hook(e, u), /D1 is busy/);
+    await between(e);
+    await hook(e, u);
+    return { events: (await events(e)).filter(x => x.text.includes('make it shorter')), working: (await now(e)).working };
+  };
+  for (const between of [async () => undefined, (e: Env) => hook(e, msg(901, 51, 'and add the date', { reply_to_message: { message_id: 7, date: 1, chat } }))]) {
+    const r = await run(between);
+    assert.deepEqual(r.events.map(x => [x.action, x.text.split('\n')[0]]), [['reply_fix', 'reply_fix']]);
+    assert.ok(r.working);
+  }
+});
+
+test('a send whose job is stored is never reported as not queued; one whose job is not there is', async () => {
+  const ready = async () => {
+    const e = env(), it = await card(e);
+    await api(e, '/items/mail%3A1/draft', draft);
+    await hook(e, press(900, 'q1', callbackData(it.short, 'send_draft')));
+    return { e, yes: press(901, 'q2', callbackData(it.short, `sy_${confirmToken(await now(e))}`)) };
+  };
+  const send = async (e: Env) => (await e.DB.prepare('SELECT state FROM draft_sends').first<{ state: string }>())!.state;
+  const phase = async (e: Env) => ((await now(e)).payload as any).draft_state.s;
+  const insert = /^INSERT INTO events/, said = () => stub.calls.filter(c => c.method === 'answerCallbackQuery').at(-1)!.body.text;
+  /** The insert goes through and its answer is lost. */
+  const loseAnswer = (e: Env) => { const prepare = e.DB.prepare.bind(e.DB); e.DB.prepare = sql => !insert.test(sql) ? prepare(sql) : { bind: (...a: unknown[]) => ({ run: async () => { await prepare(sql).bind(...a).run(); throw new Error('D1 is busy'); } }) } as never; };
+
+  for (const [what, broken] of [
+    ['the answer to the insert was lost', loseAnswer],
+    ['the look at the other jobs of the card failed', (e: Env) => failOnce(e, /FROM events WHERE user_id = \? AND item_id/)],
+  ] as const) {
+    const { e, yes } = await ready();
+    broken(e);
+    assert.equal((await hook(e, yes)).status, 200, what);
+    assert.deepEqual([(await events(e)).map(x => x.action), await send(e), await phase(e), said()], [['send_draft'], 'queued', 'sending', 'sending'], what);
+  }
+
+  const lost = await ready();
+  failOnce(lost.e, insert);
+  await hook(lost.e, lost.yes);
+  assert.deepEqual([(await events(lost.e)).length, await send(lost.e), await phase(lost.e), said()], [0, 'failed', 'failed', 'could not queue it']);
+
+  const unknown = await ready(), prepare = unknown.e.DB.prepare.bind(unknown.e.DB);
+  let down = false;
+  unknown.e.DB.prepare = sql => { if (insert.test(sql)) down = true; if (down && /events/.test(sql)) throw new Error('D1 is busy'); return prepare(sql); };
+  await hook(unknown.e, unknown.yes);
+  unknown.e.DB.prepare = prepare;
+  assert.deepEqual([await send(unknown.e), await phase(unknown.e)], ['queued', 'sending'], 'nobody can tell: no false failure, the hourly tick decides');
+});
+
+test('a deployment\'s own button that skips the job it has already done still gets the other one', async () => {
+  for (const op of [false, true]) {
+    const e = env(), did = new Set<string>();
+    cards.onAction = async c => {
+      for (const text of ['first', 'second']) if (!did.has(text)) {
+        await c.enqueue!({ id: c.now, at: c.now, text: op ? `${text} at ${did.size}` : text, quoted: '', from: { id: OWNER, name: 'x' }, action: 'check_it', item: { id: c.item.id, kind: c.item.kind, title: c.item.title } }, op ? text : undefined);
+        did.add(text);
+      }
+      return 'checking';
+    };
+    try {
+      const u = press(900, 'q1', callbackData((await card(e)).short, 'check_it'));
+      failOnce(e, /^INSERT INTO events/, 1);
+      await assert.rejects(hook(e, u), /D1 is busy/);
+      await hook(e, u);
+      assert.deepEqual((await events(e)).map(x => x.text.split('\n')[0].split(' ')[0]), ['first', 'second'], `op ${op}`);
+      did.clear();   // a delivery that does it all again
+      await hook(e, u);
+      assert.equal((await events(e)).length, 2, `op ${op}`);
+    } finally { resetCards(); }
+  }
+});
+
+test('core:0007 runs over a log that is already there, and the version before it can still write to the log', async () => {
+  const db = makeDb(), line = "INSERT INTO item_log (user_id, item_id, at, to_state, by, note) VALUES (42, 'mail:1', 1, 'new', 'job', 'insert')";
+  await db.exec('DROP INDEX item_log_update_key; ALTER TABLE item_log DROP COLUMN update_key');
+  await db.prepare(line).run(); await db.prepare(line).run();
+  assert.ok((await migrate(db, CORE_MIGRATIONS)).includes('core:0007_log_update_key'));
+  await db.prepare(line).run();
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM item_log').first<{ n: number }>())!.n, 3);
 });

@@ -10,7 +10,8 @@ import { hourly } from './hourly.ts';
 import { CORE_MIGRATIONS, migrate } from './migrations.ts';
 import type { ItemEvent } from './replies.ts';
 import { setProtected } from './protected.ts';
-import { getItem, itemLog, recentTaps } from './store.ts';
+import { expireStaleSends } from './drafts.ts';
+import { getItem, itemLog, recentTaps, setDetail } from './store.ts';
 import { fakeTg, makeDb, noSleep, type Call } from './testkit.ts';
 
 const OWNER = 111, TZ = 'UTC', T0 = Date.UTC(2026, 10, 19, 9, 0), MIN = 60e3;
@@ -491,6 +492,7 @@ const swapBeforeWrite = (r: Rig, over: Record<string, unknown>, now = T0 + 2 * M
   const batch = r.db.batch.bind(r.db);
   r.db.batch = (async (l: never[]) => { r.db.batch = batch as never; await attach(r, 'gmail:1', mail(over), now); return batch(l); }) as never;
 };
+const sends = async (r: Rig) => (await r.db.prepare('SELECT id, state, item_id FROM draft_sends ORDER BY id').all<{ id: number; state: string; item_id: string }>()).results;
 const carried = async (r: Rig) => { const p = (await r.get('gmail:1')).payload as any; return { draft: p.draft, s: p.draft_state.s, note: p.draft_state.note }; };
 
 for (const [what, over] of OTHERS) test(`a draft with another ${what}, attached between the read and the write, keeps its own phase on every tap`, async () => {
@@ -509,7 +511,8 @@ for (const [what, over] of OTHERS) test(`a draft with another ${what}, attached 
   swapBeforeWrite(yes, over);
   await yes.press(yesBtn);
   assert.deepEqual(await carried(yes), { draft: mail(over), s: 'ready', note: undefined }, 'Yes');
-  assert.equal(yes.events.length, 1, 'the approved mail itself is on its way');
+  assert.equal(yes.events.length, 0, 'the question he answered was gone by then: nothing is sent');
+  assert.equal((await sends(yes)).length, 0);
 });
 
 for (const [what, over] of OTHERS) test(`a verdict never writes the first mail back over a draft with another ${what}`, async () => {
@@ -535,4 +538,117 @@ test('the note about an earlier mail lands on the draft the card carries at the 
   const now = await carried(r);
   assert.deepEqual([now.draft.id, now.s], ['r-3', 'ready']);
   assert.match(now.note, /already sent/);
+});
+
+/** Runs `first` right before the next batch is written: the write that follows was decided on what was there before. */
+const before = (r: { db: D1Database }, first: () => Promise<unknown>) => { const batch = r.db.batch.bind(r.db); r.db.batch = (async (l: never[]) => { r.db.batch = batch as never; await first(); return batch(l); }) as never; };
+/** The same for a single statement that matches. */
+const beforeRun = (r: { db: D1Database }, re: RegExp, first: () => Promise<unknown>) => {
+  const prepare = r.db.prepare.bind(r.db);
+  r.db.prepare = ((sql: string) => {
+    if (!re.test(sql)) return prepare(sql);
+    r.db.prepare = prepare;
+    return { bind: (...a: unknown[]) => ({ run: async () => { await first(); return prepare(sql).bind(...a).run(); } }) };
+  }) as never;
+};
+const asked = async () => { const r = await setup(); await r.post(mailCard); await attach(r, 'gmail:1', mail()); await r.press(r.button('✉️ Send')); return { r, yes: r.button(/^Yes, send/), no: r.button('Cancel') }; };
+
+test('Yes and Cancel at the same moment: the first to be written counts, and the other one says so', async () => {
+  const a = await asked();
+  let said: unknown;
+  before(a.r, async () => { said = await a.r.press(a.no); });
+  assert.match(String(await a.r.press(a.yes)), /confirmation expired/);
+  assert.deepEqual([said, a.r.events.length, await sends(a.r), (await carried(a.r)).s], ['cancelled', 0, [], 'ready'], 'cancelled means that nothing goes out');
+
+  const b = await asked();
+  before(b.r, async () => { said = await b.r.press(b.yes); });
+  assert.equal(await b.r.press(b.no), 'already sending');
+  assert.deepEqual([said, b.r.events.length, (await sends(b.r)).map(x => x.state), (await carried(b.r)).s], ['sending', 1, ['queued'], 'sending']);
+});
+
+test('two Yes at the same moment are one job, on one card and on two cards with the same draft, also for a retry', async () => {
+  const { r, yes } = await asked();
+  before(r, () => r.press(yes));
+  assert.equal(await r.press(yes), 'already sending');
+  assert.deepEqual([r.events.length, (await sends(r)).length], [1, 1]);
+  await done(r, queued(r), { state: 'failed', reason: 'no network' });
+  await r.press(r.button('✉️ Send'), T0 + 3 * MIN);
+  const one = r.button(/^Yes, send/);
+  await r.post({ ...mailCard, id: 'gmail:2' });
+  await attach(r, 'gmail:2', mail());
+  await r.press(`v1:${(await r.get('gmail:2')).short}:send_draft`, T0 + 3 * MIN);
+  const two = r.button(/^Yes, send/);
+  assert.notEqual(one, two);
+  before(r, () => r.press(two, T0 + 3 * MIN));
+  assert.equal(await r.press(one, T0 + 3 * MIN), 'already sending');
+  assert.deepEqual([r.events.length, (await sends(r)).map(x => [x.state, x.item_id])], [2, [['queued', 'gmail:2']]]);
+});
+
+test('a card closed while Yes is on its way sends nothing', async () => {
+  const { r, yes } = await asked();
+  before(r, () => r.press(`v1:${r.button('Cancel').split(':')[1]}:done`));
+  assert.equal(await r.press(yes), 'not allowed');
+  assert.deepEqual([r.events.length, await sends(r)], [0, []]);
+});
+
+test('a note written on the card from an older read does not bring an answered question back', async () => {
+  const { r, yes } = await asked(), read = await r.get('gmail:1');
+  await r.press(yes);
+  await setDetail(r.db, read, 'more about it', T0 + 2 * MIN, 'job');
+  await route(r, 'POST', '/items/gmail%3A1/reply-draft', { text: 'Hi', hash: 'c'.repeat(64) });
+  const p = (await r.get('gmail:1')).payload as any;
+  assert.deepEqual([p.draft_state.s, p.detail, p.reply.text], ['sending', 'more about it', 'Hi']);
+});
+
+test('the hourly tick never overwrites a result that arrived while it was looking', async () => {
+  const late = T0 + 60 * MIN;
+  for (const [what, first, state, card] of [
+    ['sent', (r: Rig, id: number) => done(r, id, { state: 'sent' }, late), 'sent', 'done'],
+    ['taken by the runner', (r: Rig, id: number) => route(r, 'POST', `/owner/draft-send/${id}/claim`, { event_id: 1 }, late), 'sending', 'shown'],
+  ] as const) {
+    const { r, yes } = await asked();
+    await r.press(yes);
+    const id = queued(r);
+    beforeRun(r, /^UPDATE draft_sends SET state = \?/, () => first(r, id));
+    assert.equal(await expireStaleSends(r.db, late, TZ), 0, what);
+    assert.deepEqual([(await sends(r))[0].state, (await r.get('gmail:1')).state], [state, card], what);
+    assert.notEqual((await carried(r)).s, 'failed', what);
+  }
+});
+
+test('sent is final: a failure written at the same moment changes neither the send nor its card, in either order', async () => {
+  const { r, yes } = await asked();
+  await r.press(yes);
+  const id = queued(r);
+  beforeRun(r, /^UPDATE draft_sends SET state = \?/, () => done(r, id, { state: 'sent' }));
+  await done(r, id, { state: 'failed', reason: 'late' });
+  assert.deepEqual([(await sends(r))[0].state, (await r.get('gmail:1')).state, (await carried(r)).s], ['sent', 'done', 'sent']);
+
+  const b = await asked();
+  await b.r.press(b.yes);
+  before(b.r, () => done(b.r, queued(b.r), { state: 'sent' }));   // between the failure on record and the card
+  await done(b.r, queued(b.r), { state: 'failed', reason: 'late' });
+  assert.deepEqual([(await sends(b.r))[0].state, (await b.r.get('gmail:1')).state, (await carried(b.r)).s], ['sent', 'done', 'sent']);
+});
+
+test('an Undo takes back the tap it was pressed for, not an answer given meanwhile', async () => {
+  const { db, post, press, button, get } = await setup();
+  await post(ask([YES, NO]));
+  await press(button('Yes'));
+  const undo = button(/Undo/);
+  before({ db }, async () => { await press(undo); await press(button('No')); });
+  assert.match(String(await press(undo)), /already closed/);
+  const it = await get('q:1');
+  assert.deepEqual([it.state, (it.payload as any).answer], ['done', 'no']);
+});
+
+test('an answer is not reported under the question that replaced it; the answer to the new one is', async () => {
+  const { db, post, press, button } = await setup(), taps = async () => (await recentTaps(db, OWNER, 0)).map(x => [x.note, x.title]);
+  await post(ask([YES, NO]));
+  await press(button('Yes'));
+  assert.deepEqual(await taps(), [['answer:yes', 'Renew the domain?']]);
+  await post(ask([YES, NO], 'Delete the domain?'), T0 + 2 * MIN);
+  assert.deepEqual(await taps(), []);
+  await press(button('No'), T0 + 3 * MIN);
+  assert.deepEqual(await taps(), [['answer:no', 'Delete the domain?']]);
 });

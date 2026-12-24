@@ -5,7 +5,7 @@ import type { Item } from './contract.ts';
 import { cards } from './cardconfig.ts';
 import { settle } from './fsm.ts';
 import { digest14 } from './grammar.ts';
-import { applySettle, getItem, setUi } from './store.ts';
+import { applySettle, getItem, setKeys, setUi } from './store.ts';
 import { S, t } from './strings.ts';
 import { parts } from './tz.ts';
 
@@ -66,15 +66,20 @@ export function parseReply(raw: unknown, now: number): ReplyDraft | string {
   return { text, hash, at: now, ...(missing ? { missing } : {}) };
 }
 
-/** Writes the draft's phase. Without a new `draft` it is about the one `item` was read with: false when the card carries another by now. */
-async function patch(db: D1Database, item: Item, draft: DraftInfo | undefined, state: DraftState, now: number, note: string | null, extra: Record<string, unknown> = {}): Promise<boolean> {
-  const had = draftOf(item), payload = { ...((item.payload ?? {}) as Record<string, unknown>), ...(draft ? { draft } : {}), ...extra, draft_state: state };
-  const res = await db.batch([
-    db.prepare(`UPDATE items SET payload = ? WHERE user_id = ? AND id = ?${draft ? '' : " AND json_extract(payload, '$.draft.account') IS ? AND json_extract(payload, '$.draft.id') IS ? AND json_extract(payload, '$.draft.hash') IS ?"}`)
-      .bind(JSON.stringify(payload), item.user_id, item.id, ...(draft ? [] : [had?.account ?? null, had?.id ?? null, had?.hash ?? null])),
-    ...(note ? [db.prepare('INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) SELECT ?,?,?,?,?,?,? WHERE changes() > 0').bind(item.user_id, item.id, now, item.state, item.state, 'draft', note)] : []),
-  ]);
-  return res[0].meta.changes > 0;
+interface Guard { sql: string; args: unknown[] }
+const OPEN: Guard = { sql: "state IN ('new','shown')", args: [] };
+/** Every step of a send is one write from the exact state it was decided on: this draft in this phase, entered at this moment (so this very question). Zero rows: somebody was faster, read the card again.
+ *  A new `draft` replaces whatever is there. Only the named keys of the payload are written. */
+function phaseStmt(db: D1Database, item: Item, draft: DraftInfo | undefined, state: DraftState, extra: Record<string, unknown> = {}, guard?: Guard): D1PreparedStatement {
+  const had = draftOf(item), ph = (item.payload as { draft_state?: DraftState } | null)?.draft_state, set: Record<string, unknown> = { ...(draft ? { draft } : {}), ...extra, draft_state: state };
+  const from: [string, unknown][] = draft ? [] : [['draft.account', had?.account], ['draft.id', had?.id], ['draft.hash', had?.hash], ['draft_state.s', ph?.s], ['draft_state.at', ph?.at]];
+  return db.prepare(`UPDATE items SET ${setKeys(Object.keys(set))} WHERE user_id = ? AND id = ?${from.map(([k]) => ` AND json_extract(payload, '$.${k}') IS ?`).join('')}${guard ? ` AND ${guard.sql}` : ''}`)
+    .bind(...Object.values(set).map(v => JSON.stringify(v)), item.user_id, item.id, ...from.map(([, v]) => v ?? null), ...(guard?.args ?? []));
+}
+const logStmt = (db: D1Database, item: Item, now: number, note: string) =>
+  db.prepare('INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) SELECT ?,?,?,?,?,?,? WHERE changes() > 0').bind(item.user_id, item.id, now, item.state, item.state, 'draft', note);
+async function patch(db: D1Database, item: Item, draft: DraftInfo | undefined, state: DraftState, now: number, note: string | null, o: { extra?: Record<string, unknown>; guard?: Guard } = {}): Promise<boolean> {
+  return (await db.batch([phaseStmt(db, item, draft, state, o.extra, o.guard), ...(note ? [logStmt(db, item, now, note)] : [])]))[0].meta.changes > 0;
 }
 
 /** The runner attaches (or refreshes) the draft shown in a card. `changed` is false when the same content is already there (the caller then sends no continuation again). */
@@ -82,7 +87,7 @@ export async function attachDraft(db: D1Database, item: Item, draft: DraftInfo, 
   const had = draftOf(item);
   const same = !!had && had.hash === draft.hash && JSON.stringify(had) === JSON.stringify(draft);
   if (same && phaseOf(item).s !== 'refused') return { ok: true, changed: false };
-  const ok = await patch(db, item, draft, { s: 'ready', at: now }, now, `draft attached ${draft.account}:${draft.id} ${draft.hash.slice(0, 8)}`, ring ? { ring_at: now } : {});
+  const ok = await patch(db, item, draft, { s: 'ready', at: now }, now, `draft attached ${draft.account}:${draft.id} ${draft.hash.slice(0, 8)}`, { extra: ring ? { ring_at: now } : {} });
   return { ok, changed: true };
 }
 
@@ -90,10 +95,10 @@ export async function attachDraft(db: D1Database, item: Item, draft: DraftInfo, 
 export async function attachReply(db: D1Database, item: Item, reply: ReplyDraft, now: number, ring = false): Promise<{ ok: boolean; changed: boolean }> {
   const had = replyOf(item);
   if (had && had.hash === reply.hash && (had.missing ?? '') === (reply.missing ?? '')) return { ok: true, changed: false };
-  const payload = { ...((item.payload ?? {}) as Record<string, unknown>), reply, ...(ring ? { ring_at: now } : {}) };
+  const set = { reply, ...(ring ? { ring_at: now } : {}) };
   const res = await db.batch([
-    db.prepare('UPDATE items SET payload = ? WHERE user_id = ? AND id = ?').bind(JSON.stringify(payload), item.user_id, item.id),
-    db.prepare('INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) SELECT ?,?,?,?,?,?,? WHERE changes() > 0').bind(item.user_id, item.id, now, item.state, item.state, 'draft', `reply drafted ${reply.hash.slice(0, 8)}`),
+    db.prepare(`UPDATE items SET ${setKeys(Object.keys(set))} WHERE user_id = ? AND id = ?`).bind(...Object.values(set).map(v => JSON.stringify(v)), item.user_id, item.id),
+    logStmt(db, item, now, `reply drafted ${reply.hash.slice(0, 8)}`),
   ]);
   return { ok: res[0].meta.changes > 0, changed: true };
 }
@@ -107,6 +112,12 @@ export async function sendsToday(db: D1Database, now: number, tz: string): Promi
 export type Tap = { toast: string; render: boolean; event?: { row: number } };
 const NOT_NOW = () => S.not_allowed;
 
+/** A tap decides on the card as it was read and writes only over that. A lost write (null) is decided again on the card as it is now, which is then also shown. */
+async function tapOn(db: D1Database, item: Item, step: (i: Item) => Promise<Tap | null>): Promise<Tap> {
+  for (let n = 0, cur: Item | null = item; n < 5 && cur; n++, cur = await getItem(db, item.user_id, item.id)) { const r = await step(cur); if (r) return n ? { ...r, render: true } : r; }
+  return { toast: S.tap_outdated, render: true };
+}
+
 /** Step 1 "Send": the card turns into the question "Really send to <To>?". Nothing is queued yet. */
 export async function tapSend(db: D1Database, item: Item, now: number): Promise<Tap> {
   const d = draftOf(item);
@@ -114,15 +125,16 @@ export async function tapSend(db: D1Database, item: Item, now: number): Promise<
   const ph = phaseOf(item).s;
   if (ph === 'sending') return { toast: S.send_already_sending, render: false };
   if (ph === 'sent') return { toast: S.send_already_sent, render: false };
-  if (!(await patch(db, item, undefined, { s: 'confirm', at: now }, now, 'confirm asked'))) return { toast: NOT_NOW(), render: false };
+  if (!(await patch(db, item, undefined, { s: 'confirm', at: now }, now, 'confirm asked', { guard: OPEN }))) return { toast: S.tap_outdated, render: true };   // another draft may be there now: he presses Send again under the one he sees
   return { toast: t('send_confirm_q', { to: d.to }).slice(0, 190), render: true };
 }
 
-export async function tapCancel(db: D1Database, item: Item, now: number): Promise<Tap> {
-  if (!draftOf(item) || phaseOf(item).s !== 'confirm') return { toast: S.already_handled, render: false };
-  await patch(db, item, undefined, { s: 'ready', at: now }, now, 'confirm cancelled');
-  return { toast: S.cancelled, render: true };
-}
+/** Says «cancelled» only when this write closed the question. */
+export const tapCancel = (db: D1Database, item: Item, now: number): Promise<Tap> => tapOn(db, item, async cur => {
+  const ph = phaseOf(cur).s;
+  if (!draftOf(cur) || ph !== 'confirm') return { toast: ph === 'sending' ? S.send_already_sending : ph === 'sent' ? S.send_already_sent : S.already_handled, render: false };
+  return await patch(db, cur, undefined, { s: 'ready', at: now }, now, 'confirm cancelled') ? { toast: S.cancelled, render: true } : null;
+});
 
 // The table's UNIQUE (draft_id, hash) knows no account, and SQLite cannot drop it without rebuilding the table. When another account's row holds the pair, this one is stored as
 // `<owner>/<account>/<id>` (a provider's id has no slash, see parseDraft); every read outside these two functions gets the provider's id back (plainId).
@@ -131,40 +143,40 @@ const plainId = (r: SendRow): SendRow => ({ ...r, draft_id: r.draft_id.slice(r.d
 const ownSend = (db: D1Database, userId: number, d: DraftInfo) => db.prepare('SELECT id, state FROM draft_sends WHERE user_id = ? AND account = ? AND hash = ? AND draft_id IN (?, ?)')
   .bind(userId, d.account, d.hash, d.id, scopedId(userId, d)).first<{ id: number; state: string }>();
 
-/** Step 2 "Yes, send": the callback carries the token of the question it was drawn for (confirmToken), and only the open one counts. A button from before tokens carries 12 hex of the content hash, which never equals one. The row is the idempotency key: one per owner, account, provider draft and content (ownSend). */
-export async function tapConfirm(db: D1Database, item: Item, token: string, now: number, tz: string, cap: number): Promise<Tap> {
+/** Step 2 "Yes, send": the callback carries the token of the question it was drawn for (confirmToken), and only the open one counts. A button from before tokens carries 12 hex of the content hash, which never equals one. The open question is used up and the send row made or taken again in one batch, so a Cancel, another draft or a second Yes in between leaves nothing to queue. The row is the idempotency key: one per owner, account, provider draft and content (ownSend). */
+export const tapConfirm = (db: D1Database, item: Item, token: string, now: number, tz: string, cap: number): Promise<Tap> => tapOn(db, item, cur => confirmOn(db, cur, token, now, tz, cap));
+async function confirmOn(db: D1Database, item: Item, token: string, now: number, tz: string, cap: number): Promise<Tap | null> {
   const d = draftOf(item), ph = phaseOf(item);
   if (!d || !['new', 'shown'].includes(item.state)) return { toast: NOT_NOW(), render: false };
   if (ph.s === 'sending') return { toast: S.send_already_sending, render: false };
   if (ph.s === 'sent') return { toast: S.send_already_sent, render: false };
   if (ph.s !== 'confirm' || now - ph.at > CONFIRM_TTL_MS) {
-    if (ph.s === 'confirm') await patch(db, item, undefined, { s: 'ready', at: now }, now, 'confirm expired');
+    if (ph.s === 'confirm' && !(await patch(db, item, undefined, { s: 'ready', at: now }, now, 'confirm expired'))) return null;
     return { toast: S.send_confirm_expired, render: ph.s === 'confirm' };
   }
   if (token !== confirmToken(item)) return { toast: S.tap_outdated, render: true };
   const prev = await ownSend(db, item.user_id, d);
-  if (prev && (prev.state === 'sent')) { await patch(db, item, undefined, { s: 'sent', at: now, to: d.to }, now, 'tap on a sent draft'); return { toast: S.send_already_sent, render: true }; }
+  if (prev && (prev.state === 'sent')) return await patch(db, item, undefined, { s: 'sent', at: now, to: d.to }, now, 'tap on a sent draft') ? { toast: S.send_already_sent, render: true } : null;
   if (prev && (prev.state === 'queued' || prev.state === 'sending')) return { toast: S.send_already_sending, render: false };
   if ((await sendsToday(db, now, tz)) >= cap) {
-    await patch(db, item, undefined, { s: 'ready', at: now, note: t('send_cap_note', { cap }) }, now, 'daily cap');
-    return { toast: t('send_cap_toast', { cap }), render: true };
+    return await patch(db, item, undefined, { s: 'ready', at: now, note: t('send_cap_note', { cap }) }, now, 'daily cap') ? { toast: t('send_cap_toast', { cap }), render: true } : null;
   }
-  let row: number;
-  if (prev) {   // a failed or refused earlier try for the same draft and content (a Bcc removed since, a network error): the same row again, and the runner re-checks everything
-    const r = await db.prepare("UPDATE draft_sends SET state = 'queued', reason = NULL, item_id = ?, to_addr = ?, cc = ?, subject = ?, task = ?, updated_at = ? WHERE id = ? AND state IN ('failed','refused')")
-      .bind(item.id, d.to, d.cc, d.subject, JSON.stringify(d.task ?? null), now, prev.id).run();   // the earlier try may have been from another card: this one is closed by the result
-    if (!r.meta.changes) return { toast: S.already_running, render: false };
-    row = prev.id;
-  } else {
-    const insert = (key: string) => db.prepare("INSERT OR IGNORE INTO draft_sends (user_id, item_id, account, draft_id, hash, to_addr, cc, subject, task, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,'queued',?,?)")
-      .bind(item.user_id, item.id, d.account, key, d.hash, d.to, d.cc, d.subject, JSON.stringify(d.task ?? null), now, now).run();
-    let r = await insert(d.id);
-    if (!r.meta.changes && !(await ownSend(db, item.user_id, d))) r = await insert(scopedId(item.user_id, d));   // the plain id is taken by another account's send
-    if (!r.meta.changes) return { toast: S.already_running, render: false };   // a second tap raced this one
-    row = Number(r.meta.last_row_id);
-  }
-  await patch(db, item, undefined, { s: 'sending', at: now }, now, `send queued #${row}`);
-  return { toast: S.sending_toast, render: true, event: { row } };
+  // a failed or refused earlier try for the same draft and content (a Bcc removed since, a network error) is the same row again, and the runner re-checks everything;
+  // it may have been from another card: this one is closed by the result
+  const key = [item.user_id, d.account, d.hash, d.id, scopedId(item.user_id, d)], task = JSON.stringify(d.task ?? null);
+  const free: Guard = prev ? { sql: "EXISTS (SELECT 1 FROM draft_sends WHERE id = ? AND state IN ('failed','refused'))", args: [prev.id] }
+    : { sql: 'NOT EXISTS (SELECT 1 FROM draft_sends WHERE user_id = ? AND account = ? AND hash = ? AND draft_id IN (?, ?))', args: key };
+  const res = await db.batch([
+    phaseStmt(db, item, undefined, { s: 'sending', at: now }, {}, { sql: `${OPEN.sql} AND ${free.sql}`, args: free.args }),
+    prev ? db.prepare("UPDATE draft_sends SET state = 'queued', reason = NULL, item_id = ?, to_addr = ?, cc = ?, subject = ?, task = ?, updated_at = ? WHERE id = ? AND changes() > 0").bind(item.id, d.to, d.cc, d.subject, task, now, prev.id)
+      : db.prepare(`INSERT INTO draft_sends (user_id, item_id, account, draft_id, hash, to_addr, cc, subject, task, state, created_at, updated_at)
+          SELECT ?,?,?, CASE WHEN EXISTS (SELECT 1 FROM draft_sends WHERE draft_id = ? AND hash = ?) THEN ? ELSE ? END, ?,?,?,?,?,'queued',?,? WHERE changes() > 0`)   // the plain id may be taken by another account's send
+        .bind(item.user_id, item.id, d.account, d.id, d.hash, scopedId(item.user_id, d), d.id, d.hash, d.to, d.cc, d.subject, task, now, now),
+    db.prepare(`INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) SELECT ?,?,?,?,?,'draft','send queued #' || ${prev ? '?' : 'last_insert_rowid()'} WHERE changes() > 0`)
+      .bind(item.user_id, item.id, now, item.state, item.state, ...(prev ? [prev.id] : [])),
+  ]);
+  if (!res[0].meta.changes) return null;
+  return { toast: S.sending_toast, render: true, event: { row: prev ? prev.id : Number(res[1].meta.last_row_id) } };
 }
 
 export interface SendRow { id: number; user_id: number; item_id: string; account: string; draft_id: string; hash: string; to_addr: string; cc: string | null; subject: string | null; state: string; reason: string | null; gmail_id: string | null; event_id: number | null; created_at: number; updated_at: number; sent_at: number | null; task?: string | null /* JSON of the approved draft's task, 'null' for none; NULL: a row from before the column */ }
@@ -186,17 +198,18 @@ export function relation(row: SendRow, d: DraftInfo | null): 'same' | 'newer' | 
 
 /** The runner's verdict, about the draft that was approved. sent: the card collapses to "Sent HH:MM → To" and the item is settled, but a card that carries another draft by now stays open and says an earlier one went out.
  *  refused/failed: the card returns with the reason (a changed draft arrives through attachDraft first); nothing on a card that moved on to another mail.
- *  A send on record as sent is never downgraded. A repeated report about one, whatever it says, only closes a card that still shows «Sending…» for it, with the time it went out. */
-export async function finishSend(db: D1Database, id: number, b: { state?: string; reason?: string; gmail_id?: string }, now: number, tz: string): Promise<{ ok: boolean; item?: Item }> {
-  const row = await getSend(db, id);
-  if (!row || !['sent', 'refused', 'failed'].includes(String(b.state))) return { ok: false };
-  const known = row.state === 'sent', sentAt = known ? row.sent_at ?? now : now;
+ *  A send on record as sent is never downgraded. A repeated report about one, whatever it says, only closes a card that still shows «Sending…» for it, with the time it went out.
+ *  `seen`: the verdict is a guess about the send as it was read (nobody took it in time), and nothing when it has moved on since. */
+export async function finishSend(db: D1Database, id: number, b: { state?: string; reason?: string; gmail_id?: string }, now: number, tz: string, seen?: Pick<SendRow, 'state' | 'updated_at'>): Promise<{ ok: boolean; item?: Item }> {
+  if (!['sent', 'refused', 'failed'].includes(String(b.state))) return { ok: false };
+  const row = await recordVerdict(db, id, b, now, seen);
+  if (!row) return { ok: false };
+  const known = row.state === 'sent', sentAt = known ? row.sent_at ?? now : now;   // `row` is what the verdict was written over
   const state = known ? 'sent' : String(b.state), reason = known ? null : String(b.reason ?? '').slice(0, 300) || null;
   if (known) {
     const card = await getItem(db, row.user_id, row.item_id);
     if (!card || phaseOf(card).s !== 'sending' || relation(row, draftOf(card)) !== 'same') return { ok: true };
-  } else await db.prepare('UPDATE draft_sends SET state = ?, reason = ?, gmail_id = COALESCE(?, gmail_id), updated_at = ?, sent_at = CASE WHEN ? = ? THEN ? ELSE sent_at END WHERE id = ?')
-    .bind(state, reason, b.gmail_id ?? null, now, state, 'sent', now, id).run();
+  }
   const first = await getItem(db, row.user_id, row.item_id);
   if (!first) return { ok: true };
   const note = state === 'sent' ? `sent ${row.account}:${row.draft_id} -> ${row.to_addr}` : `${state}: ${reason ?? ''}`;
@@ -205,9 +218,25 @@ export async function finishSend(db: D1Database, id: number, b: { state?: string
     await db.prepare('INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) VALUES (?,?,?,?,?,?,?)').bind(first.user_id, first.id, now, first.state, first.state, 'draft', note).run();
   for (let i = 0; i < 3; i++) {   // again when a job changed the card between the read and the write
     const item = await getItem(db, row.user_id, row.item_id);
+    if (state !== 'sent' && (await getSend(db, id))?.state === 'sent') break;   // it went out after all: that report closes the card
     if (!item || await settleSend(db, item, row, state, reason, now, tz, sentAt)) break;
   }
   return { ok: true, item: (await getItem(db, row.user_id, row.item_id)) ?? undefined };
+}
+
+/** Writes the verdict over the row as it was read, and returns that row. «sent» wins over everything and is final: it comes back unwritten. Null: no such send, or not the one the caller saw. */
+async function recordVerdict(db: D1Database, id: number, b: { state?: string; reason?: string; gmail_id?: string }, now: number, seen?: Pick<SendRow, 'state' | 'updated_at'>): Promise<SendRow | null> {
+  const reason = String(b.reason ?? '').slice(0, 300) || null;
+  for (let i = 0; i < 5; i++) {
+    const row = await getSend(db, id);
+    if (!row || (seen && (row.state !== seen.state || row.updated_at !== seen.updated_at))) return null;
+    if (row.state === 'sent') return row;
+    const r = b.state === 'sent'
+      ? await db.prepare("UPDATE draft_sends SET state = 'sent', reason = ?, gmail_id = COALESCE(?, gmail_id), updated_at = ?, sent_at = ? WHERE id = ? AND state != 'sent'").bind(reason, b.gmail_id ?? null, now, now, id).run()
+      : await db.prepare("UPDATE draft_sends SET state = ?, reason = ?, gmail_id = COALESCE(?, gmail_id), updated_at = ? WHERE id = ? AND state = ? AND updated_at = ? AND state != 'sent'").bind(b.state, reason, b.gmail_id ?? null, now, id, row.state, row.updated_at).run();
+    if (r.meta.changes) return row;
+  }
+  throw new Error(`send ${id} keeps changing, its result is not written`);
 }
 
 /** One attempt to bring the card in line with a finished send. False: the card changed underneath, read it again. */
@@ -215,7 +244,7 @@ async function settleSend(db: D1Database, item: Item, row: SendRow, state: strin
   const rel = relation(row, draftOf(item)), ph = phaseOf(item), busy = ph.s === 'sending' || ph.s === 'sent';
   if (state !== 'sent') {
     if (rel === 'other' || (rel === 'newer' && (busy || ph.s === 'confirm'))) return true;
-    return patch(db, item, undefined, { s: state === 'refused' ? 'refused' : 'failed', at: now, note: reason ?? '' }, now, null);
+    return patch(db, item, undefined, { s: state === 'refused' ? 'refused' : 'failed', at: now, note: reason ?? '' }, now, null, { guard: { sql: "NOT EXISTS (SELECT 1 FROM draft_sends WHERE id = ? AND state = 'sent')", args: [row.id] } });
   }
   if (rel === 'same') {
     const sent: DraftState = { s: 'sent', at: sentAt, to: row.to_addr }, st = settle(item, 'done', now, 'draft', 'done');
@@ -236,11 +265,11 @@ export const STALE_SEND_MS = 30 * 60e3;
 /** Hourly: a send that never reached the runner, or one it started and never recorded, goes back to the card as "failed" (never silently resent: the runner checks the draft and the sent folder first).
  *  A send that went out while its card still says «Sending…» (the worker stopped, or lost every write, between the two) closes that card. */
 export async function expireStaleSends(db: D1Database, now: number, tz: string): Promise<number> {
-  const { results } = await db.prepare("SELECT id, state FROM draft_sends WHERE state IN ('queued','sending') AND updated_at < ?").bind(now - STALE_SEND_MS).all<{ id: number; state: string }>();
+  const { results } = await db.prepare("SELECT id, state, updated_at FROM draft_sends WHERE state IN ('queued','sending') AND updated_at < ?").bind(now - STALE_SEND_MS).all<{ id: number; state: string; updated_at: number }>();
   let n = 0;
   for (const r of results) {
     const reason = r.state === 'queued' ? S.send_stale_queued : S.send_stale_sending;
-    if ((await finishSend(db, r.id, { state: 'failed', reason }, now, tz)).ok) n++;
+    if ((await finishSend(db, r.id, { state: 'failed', reason }, now, tz, r)).ok) n++;
   }
   const { results: sent } = await db.prepare(`SELECT s.id FROM draft_sends s JOIN items i ON i.user_id = s.user_id AND i.id = s.item_id
     WHERE s.state = 'sent' AND json_extract(i.payload, '$.draft_state.s') = 'sending'`).all<{ id: number }>();

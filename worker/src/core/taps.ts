@@ -6,7 +6,7 @@ import { EFFORT_MS, pastDeadline, UNDO_MS, settle, undone } from './fsm.ts';
 import { firstFreeDay } from './protected.ts';
 import { keyboard } from './render.ts';
 import { metaOf } from './roll.ts';
-import { applySettle, bornAt, getItem, lastLog, setUi } from './store.ts';
+import { applySettle, applyUndo, bornAt, getItem, lastLog, setUi } from './store.ts';
 import { S, t } from './strings.ts';
 import { parts } from './tz.ts';
 import { cards } from './cardconfig.ts';
@@ -19,12 +19,15 @@ export const isGrammarTap = (a: string) => CODES.has(a) || datedSnooze(a, 0, 'UT
 export const deadlineToast = (d: string) => t('tap_deadline', { date: `${d.slice(8, 10)}.${d.slice(5, 7)}` });
 const fresh = (item: Item) => ['new', 'shown'].includes(item.state) || item.working !== null;
 
-export interface TapEnv { db: D1Database; tg: Tg; chatId: number; now: number; tz: string; by: string }
+export interface TapEnv { db: D1Database; tg: Tg; chatId: number; now: number; tz: string; by: string;
+  /** The Telegram update of the tap: stored with the change, so the tap counts once. */
+  updateKey?: string }
 
 /** Returns the toast, or null when the action is not a grammar tap. The caller reconciles after a state change (`changed`). */
 export async function grammarTap(e: TapEnv, item: Item, action: string): Promise<{ toast: string; changed: boolean } | null> {
   if (!isGrammarTap(action)) return null;
-  const { db, tg, now, tz, by } = e, stale = { toast: S.tap_closed, changed: false };
+  const { db, tg, now, tz, by, updateKey } = e, stale = { toast: S.tap_closed, changed: false };
+  const lost = async () => { const cur = await getItem(db, item.user_id, item.id); return cur && fresh(cur) ? { toast: S.tap_outdated, changed: true } : stale; };   // the write found another card: closed meanwhile, or its content changed
   const menuTo = async (m: boolean | 'pick' | 'drop', toast: string) => {
     if (item.tg_message_id === null || !fresh(item)) return stale;
     await tg.editMarkup(e.chatId, item.tg_message_id, keyboard(item, true, m, 0, 0, false, { now, tz, free: await firstFreeDay(db, now, tz) })).catch(() => undefined);
@@ -34,29 +37,24 @@ export async function grammarTap(e: TapEnv, item: Item, action: string): Promise
   if (action === 'pk') return menuTo('pick', S.tap_which_day);
   if (action === 'pl') return menuTo(true, S.tap_how_long);
   if (action === 'un') {
-    const u = undone(item, await lastLog(db, item), now);
+    const last = await lastLog(db, item), u = undone(item, last, now);
     if (!u) return { toast: S.tap_too_late, changed: false };
-    const payload = { ...((item.payload ?? {}) as Record<string, unknown>) }; for (const k of ['ui_undo', 'ui_effort', 'drop_reason', 'answer', 'answer_label']) delete payload[k];
-    const res = await db.batch([db.prepare("UPDATE items SET state = ?, snooze_until = NULL, closed_at = NULL, working = NULL, msg_state = CASE WHEN msg_state = 'collapsed' THEN 'live' ELSE msg_state END, payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = ?")
-      .bind(u.item.state, JSON.stringify(payload), item.user_id, item.id, item.state),
-      db.prepare('INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) SELECT ?,?,?,?,?,?,? WHERE changes() > 0').bind(u.log.user_id, u.log.item_id, u.log.at, u.log.from_state, u.log.to_state, u.log.by, u.log.note)]);
-    return res[0].meta.changes ? { toast: S.tap_restored, changed: true } : stale;
+    return await applyUndo(db, item, u, last!.n, updateKey) ? { toast: S.tap_restored, changed: true } : lost();
   }
   const eff = EFFORT.find(x => x[0] === action);
   if (eff) {   // the effort answer: after the closing tap only, for two minutes, once
     const p = (item.payload ?? {}) as { ui_effort?: number; effort?: number };
     if (!p.ui_effort || p.ui_effort <= now || p.effort) return stale;
     await setUi(db, item, { effort: eff[2], ui_effort: 0 });
-    await db.prepare('INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) VALUES (?,?,?,?,?,?,?)').bind(item.user_id, item.id, now, item.state, item.state, by, `effort:${eff[2]}`).run();
+    await db.prepare('INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note, update_key) VALUES (?,?,?,?,?,?,?,?)').bind(item.user_id, item.id, now, item.state, item.state, by, `effort:${eff[2]}`, updateKey ?? null).run();
     return { toast: S.tap_noted, changed: true };
   }
   if (!fresh(item)) return stale;
   const ui = (extra: Record<string, unknown> = {}) => ({ ui_undo: now + UNDO_MS, ...extra });
   const close = async (to: 'done' | 'dropped', note: string, extra: Record<string, unknown>) => {
     const st = settle(item, to, now, by, note);
-    return st && await applySettle(db, item, st, ui(extra)) ? true : false;
+    return st && await applySettle(db, item, st, ui(extra), updateKey) ? true : false;
   };
-  const lost = async () => { const cur = await getItem(db, item.user_id, item.id); return cur && fresh(cur) ? { toast: S.tap_outdated, changed: true } : stale; };   // the write found another card: closed meanwhile, or its content changed
   if (action === 'done') {
     const ok = await close('done', 'done', costUnknown(item) ? { ui_effort: now + EFFORT_MS } : {});
     return ok ? { toast: S.tap_done, changed: true } : lost();
@@ -83,7 +81,7 @@ export async function grammarTap(e: TapEnv, item: Item, action: string): Promise
     const hard = pastDeadline(item, at, tz);   // refused, one line naming it
     if (hard) return { toast: deadlineToast(hard), changed: false };
     const st = settle(item, 'snoozed', now, by, `snooze:${code}`, at, tz);
-    return st && await applySettle(db, item, st, ui()) ? { toast: S.tap_snoozed, changed: true } : lost();
+    return st && await applySettle(db, item, st, ui(), updateKey) ? { toast: S.tap_snoozed, changed: true } : lost();
   }
   return null;
 }
