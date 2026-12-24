@@ -11,7 +11,7 @@ import { firstFreeDay } from './protected.ts';
 import { deadlineToast, grammarTap, isGrammarTap } from './taps.ts';
 import { deadlineOf } from './fsm.ts';
 import { buttonEvent, replyDraftEvent, type ItemEvent } from './replies.ts';
-import { applyAction, applyUnwork, getByShort, neverChanged, revealHeld, unfoldStale } from './store.ts';
+import { applyAction, getByShort, markedBy, neverChanged, revealHeld, unfoldStale } from './store.ts';
 import { S, t } from './strings.ts';
 import type { Tg } from './tg.ts';
 
@@ -69,17 +69,17 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
     return text;
   }
   if (action === 'rp') {   // the reply button: an open card of a configured group with no draft; the job only reads and writes text, a script makes the mail draft
-    if (!canReply(item)) return answer(S.not_allowed);
+    if (!canReply(item) && !(opts.updateKey && await markedBy(db, item, 'button rp', opts.updateKey))) return answer(S.not_allowed);
     if (!sessions || !enqueue) return answer(S.queue_off_reply);
-    const ev = await replyDraftEvent(db, tg, item, who, now, tz);
+    const ev = await replyDraftEvent(db, tg, item, who, now, tz, opts.updateKey);
     if (!ev) return answer(S.already_running);
-    try { await enqueue(ev); } catch { await applyUnwork(db, item, now, 'button rp'); await reconcile(db, tg, owner, now, tz, sleep); return answer(S.queue_failed); }
+    await enqueue(ev);   // a failure fails the update, here and below: Telegram delivers the press again, and markedBy lets it through
     return answer(S.writing_toast);
   }
   if (/^c[1-3]$/.test(action)) {  // a per-item custom button: its instruction becomes a queued read-and-draft job
     const c = item.custom.find(x => x.id === action);
     if (!c || !enqueue) return answer(S.not_allowed);
-    const ev = await buttonEvent(db, tg, item, c, who, now, tz);
+    const ev = await buttonEvent(db, tg, item, c, who, now, tz, opts.updateKey);
     if (!ev) return answer(S.already_running);
     await enqueue(ev);
     return answer(S.started_draft);

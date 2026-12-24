@@ -161,7 +161,7 @@ export async function getByMessage(db: D1Database, userId: number, messageId: nu
 }
 
 /** A reply or custom button on an item: log it; a decision (open or snoozed) moves to "working". Returns true when the state moved. */
-export async function applyWork(db: D1Database, item: Item, text: string, now: number, by: string, note: string, dedupe = false): Promise<boolean> {
+export async function applyWork(db: D1Database, item: Item, text: string, now: number, by: string, note: string, dedupe = false, updateKey?: string): Promise<boolean> {
   const w = item.kind === 'decision' ? work(item, text, now, by, note, dedupe) : null;
   if (!w) {
     // other kinds, closed items and repeated presses: a reply is still history, a repeated press is not
@@ -169,12 +169,21 @@ export async function applyWork(db: D1Database, item: Item, text: string, now: n
       .bind(item.user_id, item.id, now, item.state, item.state, by, `${note}: ${text.slice(0, 80)}`).run();
     return false;
   }
+  if (updateKey) w.log.note += ` [${updateKey}]`;   // which press marked the card, see markedBy
   const res = await db.batch([
     db.prepare("UPDATE items SET state = 'snoozed', snooze_until = ?, working = ?, closed_at = NULL WHERE user_id = ? AND id = ? AND state = ? AND IFNULL(working, '') != ?")
       .bind(w.item.snooze_until, text, item.user_id, item.id, item.state, dedupe ? text : '\u0000'),
     logStmt(db, w.log),
   ]);
   return res[0].meta.changes > 0;
+}
+
+/** The card is «working» because of this very press (`note` and `updateKey` as given to applyWork). Telegram delivers a press again when it failed after the mark and before its job was stored: that is not a second tap. */
+export async function markedBy(db: D1Database, item: Item, note: string, updateKey: string): Promise<boolean> {
+  const r = await db.prepare(`SELECT l.note FROM item_log l JOIN items i ON i.user_id = l.user_id AND i.id = l.item_id
+    WHERE l.user_id = ? AND l.item_id = ? AND i.state = 'snoozed' AND i.working IS NOT NULL AND substr(l.note, 1, ?) = ? ORDER BY l.n DESC LIMIT 1`)
+    .bind(item.user_id, item.id, note.length + 2, `${note}: `).first<{ note: string }>();
+  return !!r?.note.endsWith(` [${updateKey}]`);
 }
 
 export async function applyUnwork(db: D1Database, item: Item, now: number, by: string): Promise<boolean> {

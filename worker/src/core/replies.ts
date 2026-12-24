@@ -4,7 +4,7 @@ import type { Item } from './contract.ts';
 import { draftOf, replyOf } from './drafts.ts';
 import { reconcile } from './reconcile.ts';
 import { S, t } from './strings.ts';
-import { applyWork, getByMessage } from './store.ts';
+import { applyWork, getByMessage, markedBy } from './store.ts';
 import type { Tg } from './tg.ts';
 
 const KIND_KEY: Record<Item['kind'], string> = { decision: 'kind_decision', inbox: 'kind_inbox', digest: 'kind_digest', incident: 'kind_incident', meeting: 'kind_meeting' };
@@ -20,6 +20,13 @@ export function context(item: Item): string {
   return `${S[KIND_KEY[item.kind]]} "${item.title}" (id ${item.id})${item.body ? `\n${item.body}` : ''}`.slice(0, 1500);
 }
 
+/** The card is already working: its job must go out even when this render fails, the next one catches up. */
+const showWorking = (db: D1Database, tg: Tg, userId: number, now: number, tz: string) => reconcile(db, tg, userId, now, tz).catch(e => console.error('render of a working card failed', e));
+
+/** Marks the card for a button's job. False on a repeat press; true again for the press that made the mark and then failed before its job was stored. */
+const markWorking = async (db: D1Database, item: Item, text: string, now: number, userId: number, note: string, updateKey?: string) =>
+  await applyWork(db, item, text, now, `user:${userId}`, note, true, updateKey) || (!!updateKey && await markedBy(db, item, note, updateKey));
+
 /** A reply to message `messageId` of this user. Null only when the message is not an item of theirs; a failure throws, so a card reply never passes for a chat message. */
 export async function replyEvent(db: D1Database, tg: Tg, q: { userId: number; name: string; messageId: number; text: string; eventId: number; voice?: boolean }, now: number, tz: string): Promise<ItemEvent | null> {
   const item = await getByMessage(db, q.userId, q.messageId);
@@ -28,7 +35,7 @@ export async function replyEvent(db: D1Database, tg: Tg, q: { userId: number; na
   const fix = item.kind === 'decision' && ['new', 'shown'].includes(item.state) && (!!draftOf(item) || !!replyOf(item));
   const said = q.text.trim() || (q.voice ? S.voice_note : '');
   if (await applyWork(db, item, fix ? t('fixing', { said }).slice(0, 80) : q.text, now, `user:${q.userId}`, 'reply')) {
-    await reconcile(db, tg, q.userId, now, tz).catch(e => console.error('render after a card reply failed', e));   // the card is already working: its job must go out, the next render catches up
+    await showWorking(db, tg, q.userId, now, tz);
   }
   return { id: q.eventId, at: now, text: fix ? `${FIX_HEAD}\n${q.text}` : q.text, quoted: context(item), from: { id: q.userId, name: q.name }, item: { id: item.id, kind: item.kind, title: item.title }, ...(fix ? { action: 'reply_fix' } : {}) };
 }
@@ -36,16 +43,16 @@ export async function replyEvent(db: D1Database, tg: Tg, q: { userId: number; na
 export const REPLY_HEAD = 'reply_draft', FIX_HEAD = 'reply_fix';   // first line of the event text: the runner reads the verb from it, never from the model
 
 /** The reply button: the card goes "working" and a P1 job writes the reply text. Null on a repeat press. The job reads and writes a file; a plain script makes the mail draft. */
-export async function replyDraftEvent(db: D1Database, tg: Tg, item: Item, who: { userId: number; name: string }, now: number, tz: string): Promise<ItemEvent | null> {
-  if (!(await applyWork(db, item, S.writing_reply, now, `user:${who.userId}`, 'button rp', true))) return null;
-  await reconcile(db, tg, who.userId, now, tz);
+export async function replyDraftEvent(db: D1Database, tg: Tg, item: Item, who: { userId: number; name: string }, now: number, tz: string, updateKey?: string): Promise<ItemEvent | null> {
+  if (!(await markWorking(db, item, S.writing_reply, now, who.userId, 'button rp', updateKey))) return null;
+  await showWorking(db, tg, who.userId, now, tz);
   return { id: now, at: now, text: REPLY_HEAD, quoted: context(item), from: { id: who.userId, name: who.name }, action: 'reply_draft', item: { id: item.id, kind: item.kind, title: item.title } };
 }
 
 /** A custom button pressed: null on a repeat press (already working on that instruction). */
-export async function buttonEvent(db: D1Database, tg: Tg, item: Item, c: { id: string; label: string; instruction: string }, who: { userId: number; name: string }, now: number, tz: string): Promise<ItemEvent | null> {
-  if (!(await applyWork(db, item, c.instruction, now, `user:${who.userId}`, `button ${c.id}`, true))) return null;
-  await reconcile(db, tg, who.userId, now, tz);
+export async function buttonEvent(db: D1Database, tg: Tg, item: Item, c: { id: string; label: string; instruction: string }, who: { userId: number; name: string }, now: number, tz: string, updateKey?: string): Promise<ItemEvent | null> {
+  if (!(await markWorking(db, item, c.instruction, now, who.userId, `button ${c.id}`, updateKey))) return null;
+  await showWorking(db, tg, who.userId, now, tz);
   return { id: now, at: now, text: `${c.instruction}\n\n${draftOnly()}`, quoted: context(item), from: { id: who.userId, name: who.name }, action: c.id,
     item: { id: item.id, kind: item.kind, title: item.title } };
 }

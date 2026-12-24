@@ -99,6 +99,33 @@ test('a button press delivered again after its job ended is one job; the next pr
   assert.equal((await events(e)).length, 2);
 });
 
+test('a button press that failed after it marked the card is made up for by the next delivery; another tap meanwhile is not a job', async () => {
+  Object.assign(cards, { groups: { mail: 'mail' }, replyGroups: ['mail'] });
+  try {
+    for (const [action, broken] of [['c1', /^INSERT INTO events/], ['c1', /FROM sessions/], ['rp', /^INSERT INTO events/], ['rp', /FROM sessions/]] as const) {
+      const e = env(), it = await card(e), data = callbackData(it.short, action, action === 'c1' ? cardRev(it) : undefined), what = `${action} ${broken}`;
+      failOnce(e, broken);
+      await assert.rejects(hook(e, press(900, 'q1', data)), /D1 is busy/, what);
+      assert.ok((await getItem(e.DB, OWNER, 'mail:1'))!.working, what);
+      await hook(e, press(901, 'q2', data));
+      assert.equal((await events(e)).length, 0, `${what}: a second tap`);
+      assert.deepEqual((await Promise.all([hook(e, press(900, 'q1', data)), hook(e, press(900, 'q1', data))])).map(r => r.status), [200, 200]);
+      assert.deepEqual((await events(e)).map(x => x.action), [action === 'c1' ? 'c1' : 'reply_draft'], what);
+      await finished(e);
+      await hook(e, press(900, 'q1', data));
+      assert.equal((await events(e)).length, 1, what);
+      assert.equal((await getItem(e.DB, OWNER, 'mail:1'))!.working, null, what);
+    }
+  } finally { resetCards(); }
+});
+
+test('a button\'s job goes out when the render of its card failed', async () => {
+  const e = env(), it = await card(e);
+  failOnce(e, /AS n FROM items WHERE user_id = \? AND held = 1/);
+  assert.equal((await hook(e, press(900, 'q1', callbackData(it.short, 'c1', cardRev(it))))).status, 200);
+  assert.equal((await events(e)).length, 1);
+});
+
 test('a deployment\'s own button that queues two jobs gets both, once each, when the second insert failed', async () => {
   const e = env();
   cards.onAction = async c => {
