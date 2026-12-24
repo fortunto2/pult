@@ -17,6 +17,7 @@ test('two users with the same item id never see each other\'s rows', async () =>
   assert.deepEqual((await renderable(db, B)).map((i) => i.title), ['B owns this']);
   assert.equal((await getByShort(db, A, a.short))?.title, 'A owns this');
   assert.equal((await getByShort(db, B, b.short))?.title, 'B owns this');
+  assert.deepEqual([await getByShort(db, A, b.short), await getByShort(db, B, a.short)], [null, null], 'the short id is a hash of owner and id, so only the other one\'s id shows that the query looks at the owner');
   assert.equal((await itemLog(db, A, 'mail:1')).length, 1);
   assert.equal(await getItem(db, 99, 'mail:1'), null);
 });
