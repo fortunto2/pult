@@ -5,7 +5,7 @@ import { ACTIONS, type Item } from './contract.ts';
 import { digestViews } from './digest.ts';
 import { foldedProse, linkify, metaLine, metaOf, parseRoll, rollView } from './roll.ts';
 import { cards } from './cardconfig.ts';
-import { accountLabel, COPY_MAX, draftOf, phaseOf, replyOf } from './drafts.ts';
+import { accountLabel, COPY_MAX, type DraftInfo, draftOf, phaseOf, replyOf } from './drafts.ts';
 import { S, t } from './strings.ts';
 import { afterKey, afterRows, cardRev, decisionRows, type GrammarCtx, type Menu } from './grammar.ts';
 
@@ -74,6 +74,9 @@ export function workingKeyboard(item: Item, x: GrammarCtx = {}): Markup {
   return running ? { inline_keyboard: [...m.inline_keyboard, [{ text: `⏳ ${running.label}`, disabled: {} }]] } : m;
 }
 
+const confirmKeyboard = (item: Item, draft: DraftInfo, whole: boolean): Markup => ({ inline_keyboard: [[
+  ...(whole ? [{ text: t('send_yes_btn', { to: draft.to }).slice(0, 60), callback_data: callbackData(item.short, `sy_${draft.hash.slice(0, 12)}`), style: 'danger' } as Button] : []), { text: S.cancel_btn, callback_data: callbackData(item.short, 'sn') }]] });
+
 function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number, stale: number, calm: boolean, x: GrammarCtx): Markup {
   const state = item.actions.filter(a => ACTIONS[a]?.tier === 'state');  // draft-tier buttons are the grammar's and the custom ones
   const label = (a: string) => (a === 'done' ? S.done_btn : a === 'drop' ? '✖️' : ACTIONS[a].label);
@@ -98,9 +101,10 @@ function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number
   if (item.kind === 'incident' && fix) copyBtn.unshift({ text: S.copy_cmd_btn, copy_text: { text: fix.slice(0, 256) } });
   const rows: Button[][] = [];
   const draft = draftOf(item), ph = phaseOf(item).s;
+  const whole = !!draft && sendable(item, x.now ?? Date.now(), x.tz ?? 'UTC');   // no Send and no Yes under a mail that is not all there
   if (GRAMMAR && item.kind === 'decision') {   // one grammar for every decision card (grammar.ts)
     const open = ['new', 'shown'].includes(item.state);
-    if (draft && open && !menu && ph === 'confirm') return { inline_keyboard: [[{ text: t('send_yes_btn', { to: draft.to }).slice(0, 60), callback_data: callbackData(item.short, `sy_${draft.hash.slice(0, 12)}`), style: 'danger' }, { text: S.cancel_btn, callback_data: callbackData(item.short, 'sn') }]] };
+    if (draft && open && !menu && ph === 'confirm') return confirmKeyboard(item, draft, whole);
     if (draft && open && !menu && ph === 'sending') return { inline_keyboard: [] };
     const extras: Button[] = [...(details ? [cb(details, S.details)] : []), ...others, ...url, ...recheck, ...copyBtn];
     const g = decisionRows(item, menu, extras as never, { ...x, reply: canReply(item) }) as Button[][];
@@ -113,16 +117,16 @@ function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number
       ].filter(r => r.length) };
     }
     if (draft && open && !menu) {   // the draft is in the card: row 1 = send-on-confirm, row 2 = later and the rest
-      const sendRow: Button[] = [{ text: S.send_btn, callback_data: callbackData(item.short, 'send_draft'), style: 'success' }, { text: S.fix_btn, callback_data: callbackData(item.short, 'fix_draft') }, { text: S.not_needed, callback_data: callbackData(item.short, 'dm') }];
+      const sendRow: Button[] = [...(whole ? [{ text: S.send_btn, callback_data: callbackData(item.short, 'send_draft'), style: 'success' } as Button] : []), { text: S.fix_btn, callback_data: callbackData(item.short, 'fix_draft') }, { text: S.not_needed, callback_data: callbackData(item.short, 'dm') }];
       const later = g[0].find(b => 'callback_data' in b && b.callback_data.endsWith(':snooze_menu'));
       return { inline_keyboard: [sendRow, [...(later ? [later] : []), ...extras.slice(0, 2)]].filter(r => r.length) };
     }
     return { inline_keyboard: g.filter(r => r.length) };
   }
   if (draft && !menu && ['new', 'shown'].includes(item.state)) {   // send on confirm: the draft is IN the card; two taps, the second names the recipient
-    if (ph === 'confirm') return { inline_keyboard: [[{ text: t('send_yes_btn', { to: draft.to }).slice(0, 60), callback_data: callbackData(item.short, `sy_${draft.hash.slice(0, 12)}`), style: 'danger' }, { text: S.cancel_btn, callback_data: callbackData(item.short, 'sn') }]] };
+    if (ph === 'confirm') return confirmKeyboard(item, draft, whole);
     if (ph === 'sending') return { inline_keyboard: [] };
-    rows.push([{ text: S.send_btn, callback_data: callbackData(item.short, 'send_draft'), style: 'success' }, { text: S.fix_btn, callback_data: callbackData(item.short, 'fix_draft') }, { text: S.not_needed, callback_data: callbackData(item.short, 'drop') }]);
+    rows.push([...(whole ? [{ text: S.send_btn, callback_data: callbackData(item.short, 'send_draft'), style: 'success' } as Button] : []), { text: S.fix_btn, callback_data: callbackData(item.short, 'fix_draft') }, { text: S.not_needed, callback_data: callbackData(item.short, 'drop') }]);
   }
   if (menu) rows.push(snoozeRow);
   else {
@@ -139,7 +143,8 @@ function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number
 }
 
 const hanging = (item: Item, now: number) => Math.floor((now - item.first_seen) / DAY);
-const renderKey = (item: Item, now: number, held = 0) => `${item.hash}${replyOf(item) ? ':r' + replyOf(item)!.hash.slice(0, 8) + (replyOf(item)!.missing ?? '').length : ''}${draftOf(item)?.missing ? ':m' + draftOf(item)!.missing!.length : ''}${held ? ':h' + held : ''}:${item.kind === 'decision' ? hanging(item, now) : 0}${item.working ? ':w' + item.working : ''}${payloadOf(item).detail ? ':d' + payloadOf(item).detail!.length : ''}${item.custom.length || metaOf(item).answers ? ':q' + cardRev(item) : ''}${draftOf(item) ? ':g' + draftOf(item)!.hash.slice(0, 8) + phaseOf(item).s + phaseOf(item).at : ''}`;
+/** What the live message shows: equal to `rendered_hash` when Telegram has the current card. */
+export const renderKey = (item: Item, now: number, held = 0) => `${item.hash}${replyOf(item) ? ':r' + replyOf(item)!.hash.slice(0, 8) + (replyOf(item)!.missing ?? '').length : ''}${draftOf(item)?.missing ? ':m' + draftOf(item)!.missing!.length : ''}${held ? ':h' + held : ''}:${item.kind === 'decision' ? hanging(item, now) : 0}${item.working ? ':w' + item.working : ''}${payloadOf(item).detail ? ':d' + payloadOf(item).detail!.length : ''}${item.custom.length || metaOf(item).answers || draftOf(item) ? ':q' + cardRev(item) : ''}${draftOf(item) ? ':g' + draftOf(item)!.hash.slice(0, 8) + phaseOf(item).s + phaseOf(item).at : ''}`;
 
 function when(ms: number, tz: string): string {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: tz, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
@@ -163,7 +168,25 @@ interface View { html: string; text: string; pm?: string }
 const pmOk = (v: View): View => (v.pm && v.pm.length > PM_MAX ? { ...v, pm: undefined } : v);
 const pmBody = (b: string) => linkify(b.trim().replace(/\n-{3,}\n/g, '\n\n'));
 
+const fits = (v: View) => v.text.length <= PM_MAX;   // the plain twin is the longest thing Telegram may be left with (tg.ts cuts it there); a longer `pm` is dropped by pmOk
+/** A card with a mail draft: when both do not fit in one message, the card's own text makes room, never the mail. */
+function draftCard(item: Item, now: number, tz: string): View {
+  const full = cardView(item, now, tz);
+  return fits(full) ? full : cardView({ ...item, body: S.card_text_hidden, payload: { ...(item.payload as object), detail: undefined } }, now, tz);
+}
+/** The confirm question shows the whole draft in one message: the condition for offering and accepting a send. */
+export const sendable = (item: Item, now: number, tz: string): boolean =>
+  item.kind === 'decision' && !!draftOf(item) && fits(draftCard({ ...item, payload: { ...(item.payload as object), draft_state: { s: 'confirm', at: now } } }, now, tz));
+
 function liveView(item: Item, now: number, tz: string): View {
+  if (item.kind !== 'decision' || !draftOf(item)) return cardView(item, now, tz);
+  const v = draftCard(item, now, tz);
+  if (sendable(item, now, tz) || phaseOf(item).s === 'sending') return v;
+  const warn = `⚠️ ${S.send_too_long}`;   // first, because the end is what gets cut
+  return pmOk({ pm: v.pm && `<b>${esc(warn)}</b>\n\n${v.pm}`, html: `<p><b>${esc(warn)}</b></p>${v.html}`, text: `${warn}\n\n${v.text}` });
+}
+
+function cardView(item: Item, now: number, tz: string): View {
   const days = hanging(item, now);
   const p = payloadOf(item);
   if (item.kind === 'meeting') {

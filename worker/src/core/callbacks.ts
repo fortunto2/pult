@@ -2,9 +2,9 @@
 // callback_data is never trusted: the action must be in the item's stored list; a custom button's instruction is looked up here, never read from callback_data.
 import { ACTIONS } from './contract.ts';
 import { cards } from './cardconfig.ts';
-import { DEFAULT_SENDS_PER_DAY, finishSend, tapCancel, tapConfirm, tapSend } from './drafts.ts';
+import { DEFAULT_SENDS_PER_DAY, draftOf, finishSend, phaseOf, tapCancel, tapConfirm, tapSend } from './drafts.ts';
 import { cardRev } from './grammar.ts';
-import { canReply, keyboard, REVEAL, STALE, SNOOZE_BACK, SNOOZE_MENU } from './render.ts';
+import { canReply, keyboard, renderKey, sendable, REVEAL, STALE, SNOOZE_BACK, SNOOZE_MENU } from './render.ts';
 import { reconcile } from './reconcile.ts';
 import { firstFreeDay } from './protected.ts';
 import { grammarTap, isGrammarTap } from './taps.ts';
@@ -45,6 +45,11 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
   if (action === 'send_draft' || action === 'sn' || action === 'fix_draft' || sy) {   // send on confirm: only on a card that carries a draft; not in the item's action list on purpose
     if (action === 'fix_draft') return answer(S.fix_prompt);
     if (action !== 'sn' && (!sessions || !enqueue)) return answer(S.queue_off_send);
+    // Only what is on the owner's screen in full can be sent: a mail that does not fit has no Yes, and a Yes counts only while the message shows this very question.
+    const ph = phaseOf(item).s;
+    const unseen = action === 'sn' || !draftOf(item) || !['new', 'shown'].includes(item.state) || ph === 'sending' || ph === 'sent' ? null
+      : !sendable(item, now, tz) ? S.send_too_long : sy && ph === 'confirm' && item.rendered_hash !== renderKey(item, now) ? S.send_card_changed : null;
+    if (unseen) { await answer(unseen); await reconcile(db, tg, owner, now, tz, sleep); return unseen; }
     const tap = action === 'send_draft' ? await tapSend(db, item, now) : action === 'sn' ? await tapCancel(db, item, now) : await tapConfirm(db, item, sy![1], now, tz, opts.sendCap ?? DEFAULT_SENDS_PER_DAY);
     if (tap.event && enqueue) {
       try { await enqueue({ id: now, at: now, text: `send_draft ${tap.event.row}`, quoted: '', from: { id: owner, name: who.name }, action: 'send_draft', item: { id: item.id, kind: item.kind, title: item.title } }); }

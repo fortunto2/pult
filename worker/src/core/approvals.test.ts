@@ -4,6 +4,7 @@ import { afterEach, test } from 'node:test';
 import { itemsRoute } from './api.ts';
 import { handleCallback } from './callbacks.ts';
 import { resetCards } from './cardconfig.ts';
+import { draftRoute } from './drafts-api.ts';
 import type { Env } from './env.ts';
 import type { ItemEvent } from './replies.ts';
 import { getItem, itemLog } from './store.ts';
@@ -87,4 +88,50 @@ test('a custom button runs the instruction it was drawn with or nothing; without
   await post({ ...card('Look up'), id: 'mail:2' });
   assert.equal(await press(`v1:${(await get('mail:2')).short}:c1`), 'started');
   assert.match(events[1].text, /^Look up it/);
+});
+
+const mailCard = { id: 'gmail:1', title: 'Reply to the vendor', body: 'They asked for a date.' };
+const mail = (over: Record<string, unknown> = {}) => ({ account: 'work', id: 'r-1', to: 'Ann <ann@example.com>', cc: '', subject: 'Re: date', body: 'Friday works.', more: 0, attachments: [] as string[], hash: 'a'.repeat(64), ...over });
+type Rig = Awaited<ReturnType<typeof setup>>;
+const route = async ({ env, tg }: Rig, method: string, path: string, body?: unknown, now = T0) => {
+  const r = (await draftRoute(new Request(`https://x${path}`, { method, ...(body ? { body: JSON.stringify(body) } : {}) }), new URL(`https://x${path}`), env, tg, TZ, now, noSleep))!;
+  return { status: r.status, body: await r.json() as any };
+};
+const attach = (r: Rig, id: string, d: unknown, now = T0) => route(r, 'POST', `/items/${encodeURIComponent(id)}/draft`, d, now);
+const lastText = (r: Rig) => { const c = r.tg.calls.filter(x => x.op === 'edit' || x.op === 'send').at(-1)!; return (c.pm ?? c.plain!.slice(0, 4000)); };   // what tg.ts lets through
+
+test('a long card gives way to the mail: the confirm question shows the draft to its last line and attachment', async () => {
+  const r = await setup();
+  await r.post({ ...mailCard, body: 'b'.repeat(3000) });
+  await attach(r, 'gmail:1', mail({ body: `${'m'.repeat(3400)} THE END`, attachments: ['contract.pdf'] }));
+  assert.match(lastText(r), /card text hidden/);
+  await r.press(r.button('✉️ Send'));
+  assert.match(lastText(r), /THE END[^]*contract\.pdf[^]*Really send to Ann/);
+  assert.equal(await r.press(r.button(/^Yes, send/)), 'sending');
+});
+
+test('a mail that cannot be shown whole has no Send, and a Send or a Yes from an earlier keyboard is refused', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail({ body: 'm'.repeat(3600), attachments: Array.from({ length: 10 }, (_, i) => `${'f'.repeat(100)}${i}.pdf`) }));
+  assert.deepEqual(r.shown().map(k => k.text).slice(0, 2), ['✏️ Fix', 'Not needed']);
+  assert.match(lastText(r), /^⚠️ the draft does not fit/);
+  const { short } = await r.get('gmail:1');
+  assert.match(String(await r.press(`v1:${short}:send_draft`)), /does not fit/);
+  await r.db.prepare("UPDATE items SET payload = json_set(payload, '$.draft_state', json('{\"s\":\"confirm\",\"at\":' || ? || '}'))").bind(T0).run();   // asked by the previous version
+  assert.match(String(await r.press(`v1:${short}:sy_${'a'.repeat(12)}`)), /does not fit/);
+  assert.equal(r.events.length, 0);
+});
+
+test('a Yes counts only while the message shows this question: an edit that failed, or one the previous version made, is shown again first', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail());
+  await r.press(r.button('✉️ Send'));
+  const yes = r.button(/^Yes, send/);
+  await r.db.prepare("UPDATE items SET rendered_hash = 'what an earlier render left'").run();
+  assert.match(String(await r.press(yes)), /the card changed/);
+  assert.equal(r.events.length, 0);
+  assert.equal(await r.press(yes), 'sending', 'v1:<short>:sy_<hash12> itself is unchanged');
+  assert.equal(r.events.length, 1);
 });
