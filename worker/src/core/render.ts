@@ -143,8 +143,12 @@ function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number
 }
 
 const hanging = (item: Item, now: number) => Math.floor((now - item.first_seen) / DAY);
+/** The part of renderKey about buttons that mean something only under their own text: answers, custom buttons, a mail draft. */
+const boundKey = (item: Item) => `${item.custom.length || metaOf(item).answers || draftOf(item) ? ':q' + cardRev(item) : ''}${draftOf(item) ? ':g' + draftOf(item)!.hash.slice(0, 8) + phaseOf(item).s + phaseOf(item).at + (phaseOf(item).s === 'confirm' ? ':y' + confirmToken(item) : '') : ''}`;
+/** The text in the chat is this card's, by the key its last successful render stored. After an edit that failed it is still the previous one, and a keyboard alone must not go under it. */
+export const textIsCurrent = (item: Item): boolean => !!item.rendered_hash?.startsWith(`${item.hash}:`) && item.rendered_hash.includes(boundKey(item));
 /** What the live message shows: equal to `rendered_hash` when Telegram has the current card. */
-export const renderKey = (item: Item, now: number, held = 0) => `${item.hash}${replyOf(item) ? ':r' + replyOf(item)!.hash.slice(0, 8) + (replyOf(item)!.missing ?? '').length : ''}${draftOf(item)?.missing ? ':m' + draftOf(item)!.missing!.length : ''}${held ? ':h' + held : ''}:${item.kind === 'decision' ? hanging(item, now) : 0}${item.working ? ':w' + item.working : ''}${payloadOf(item).detail ? ':d' + payloadOf(item).detail!.length : ''}${item.custom.length || metaOf(item).answers || draftOf(item) ? ':q' + cardRev(item) : ''}${draftOf(item) ? ':g' + draftOf(item)!.hash.slice(0, 8) + phaseOf(item).s + phaseOf(item).at + (phaseOf(item).s === 'confirm' ? ':y' + confirmToken(item) : '') : ''}`;
+export const renderKey = (item: Item, now: number, held = 0) => `${item.hash}${replyOf(item) ? ':r' + replyOf(item)!.hash.slice(0, 8) + (replyOf(item)!.missing ?? '').length : ''}${draftOf(item)?.missing ? ':m' + draftOf(item)!.missing!.length : ''}${held ? ':h' + held : ''}:${item.kind === 'decision' ? hanging(item, now) : 0}${item.working ? ':w' + item.working : ''}${payloadOf(item).detail ? ':d' + payloadOf(item).detail!.length : ''}${boundKey(item)}`;
 
 function when(ms: number, tz: string): string {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: tz, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })

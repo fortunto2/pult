@@ -4,7 +4,7 @@ import { ACTIONS } from './contract.ts';
 import { cards } from './cardconfig.ts';
 import { DEFAULT_SENDS_PER_DAY, draftOf, finishSend, phaseOf, tapCancel, tapConfirm, tapSend } from './drafts.ts';
 import { cardRev } from './grammar.ts';
-import { canReply, keyboard, renderKey, sendable, REVEAL, STALE, SNOOZE_BACK, SNOOZE_MENU } from './render.ts';
+import { canReply, keyboard, renderKey, sendable, textIsCurrent, REVEAL, STALE, SNOOZE_BACK, SNOOZE_MENU } from './render.ts';
 import { eventByUpdate } from './queue.ts';
 import { reconcile } from './reconcile.ts';
 import { firstFreeDay } from './protected.ts';
@@ -106,6 +106,11 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
   }
   if (action === SNOOZE_MENU || action === SNOOZE_BACK) {   // keyboard only, no state change
     if (item.tg_message_id === null || !['new', 'shown'].includes(item.state)) return answer(S.already_handled);
+    if (!textIsCurrent(item)) {   // the card was replaced and its edit failed: its answers would stand under the old question
+      const text = await answer(S.tap_outdated);
+      await reconcile(db, tg, owner, now, tz, sleep);
+      return text;
+    }
     await tg.editMarkup(owner, item.tg_message_id, keyboard(item, true, action === SNOOZE_MENU, 0, 0, false, { now, tz, free: await firstFreeDay(db, now, tz) })).catch(() => undefined);
     return answer(action === SNOOZE_MENU ? S.tap_how_long : S.ok);
   }

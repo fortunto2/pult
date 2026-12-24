@@ -50,6 +50,25 @@ test('the same answers under another question are another question', async () =>
   assert.equal((await get('q:1')).state, 'shown');
 });
 
+test('Back never puts the answers of a new question under the old text: the whole message is shown again first', async () => {
+  const { tg, post, press, button, get } = await setup(), ops = () => tg.calls.filter(c => c.op !== 'answer');
+  await post(ask([YES, NO]));
+  await press(button('⏰ Later'));
+  await press(button('← Back'));
+  assert.equal(ops().at(-1)!.op, 'markup', 'the text is current: the keyboard alone comes back');
+  await press(button('⏰ Later'));
+  tg.failNext('Bad Gateway');
+  await post(ask([YES, NO], 'Delete the domain?'));
+  const back = button('← Back'), before = ops().length;
+  tg.failNext('Bad Gateway');
+  assert.match(String(await press(back)), /out of date/);
+  assert.equal(ops().length, before, 'Telegram still shows the old question, so no answers either');
+  assert.match(String(await press(back)), /out of date/);
+  assert.deepEqual(ops().slice(before).map(c => [c.op, /Delete the domain/.test(c.pm!)]), [['edit', true]]);
+  assert.equal(await press(button('Yes')), 'Yes');
+  assert.equal(((await get('q:1')).payload as any).answer, 'yes');
+});
+
 test('format before revisions, v1:<short>:a0: refused, and the card gets buttons that work', async () => {
   const { db, tg, post, press, button, get } = await setup();
   await post(ask([YES, NO]));
