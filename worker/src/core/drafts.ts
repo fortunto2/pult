@@ -130,14 +130,22 @@ export async function tapSend(db: D1Database, item: Item, now: number): Promise<
   return { toast: t('send_confirm_q', { to: d.to }).slice(0, 190), render: true };
 }
 
-/** Says «cancelled» only when this write closed the question and no other card has this very mail on its way or sent. */
+/** Says «cancelled» only when this write closed the question and no other card has this very mail on its way or sent. The same mail may be asked about on another card, where a Yes is being handled at this moment:
+ *  every open question about it is closed in the same batch, so that Yes finds none. */
 export const tapCancel = (db: D1Database, item: Item, now: number): Promise<Tap> => tapOn(db, item, async cur => {
   const ph = phaseOf(cur).s;
   if (!draftOf(cur) || ph !== 'confirm') return { toast: ph === 'sending' ? S.send_already_sending : ph === 'sent' ? S.send_already_sent : S.already_handled, render: false };
   const d = draftOf(cur)!, key = [cur.user_id, d.account, d.hash, d.id, scopedId(cur.user_id, d)], out = (await ownSend(db, cur.user_id, d))?.state ?? '';
   const sent = out === 'sent' ? S.send_already_sent : out === 'queued' || out === 'sending' ? S.send_already_sending : null;
   const none: Guard = { sql: "NOT EXISTS (SELECT 1 FROM draft_sends WHERE user_id = ? AND account = ? AND hash = ? AND draft_id IN (?, ?) AND state IN ('queued','sending','sent'))", args: key };
-  return await patch(db, cur, undefined, { s: 'ready', at: now }, now, 'confirm cancelled', sent ? {} : { guard: none }) ? { toast: sent ?? S.cancelled, render: true } : null;
+  const others = `user_id = ? AND id != ? AND json_extract(payload, '$.draft_state.s') = 'confirm' AND json_extract(payload, '$.draft.account') = ? AND json_extract(payload, '$.draft.id') = ? AND json_extract(payload, '$.draft.hash') = ? AND changes() > 0`;
+  const mail = [cur.user_id, cur.id, d.account, d.id, d.hash], ready: DraftState = { s: 'ready', at: now };
+  const res = await db.batch([
+    phaseStmt(db, cur, undefined, ready, {}, sent ? undefined : none),
+    db.prepare(`INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) SELECT user_id, id, ?, state, state, 'draft', 'confirm cancelled' FROM items WHERE (user_id = ? AND id = ? AND changes() > 0) OR (${others})`).bind(now, cur.user_id, cur.id, ...mail),
+    db.prepare(`UPDATE items SET ${setKeys(['draft_state'])}, rendered_hash = NULL WHERE ${others}`).bind(JSON.stringify(ready), ...mail),
+  ]);
+  return res[0].meta.changes ? { toast: sent ?? S.cancelled, render: true } : null;
 });
 
 // The table's UNIQUE (draft_id, hash) knows no account, and SQLite cannot drop it without rebuilding the table. When another account's row holds the pair, this one is stored as
@@ -183,19 +191,32 @@ async function confirmOn(db: D1Database, item: Item, token: string, now: number,
   return { toast: S.sending_toast, render: true, event: { row: prev ? prev.id : Number(res[1].meta.last_row_id) } };
 }
 
-export interface SendRow { id: number; user_id: number; item_id: string; account: string; draft_id: string; hash: string; to_addr: string; cc: string | null; subject: string | null; state: string; reason: string | null; gmail_id: string | null; event_id: number | null; created_at: number; updated_at: number; sent_at: number | null; task?: string | null /* JSON of the approved draft's task, 'null' for none; NULL: a row from before the column */ }
+export interface SendRow { id: number; user_id: number; item_id: string; account: string; draft_id: string; hash: string; to_addr: string; cc: string | null; subject: string | null; state: string; reason: string | null; gmail_id: string | null; event_id: number | null; lease_id?: string | null /* who got the permission to send, see claimSend */; created_at: number; updated_at: number; sent_at: number | null; task?: string | null /* JSON of the approved draft's task, 'null' for none; NULL: a row from before the column */ }
 export const getSend = async (db: D1Database, id: number): Promise<SendRow | null> => { const r = await db.prepare('SELECT * FROM draft_sends WHERE id = ?').bind(id).first<SendRow>(); return r && plainId(r); };
 
-/** The runner asks to start: queued -> sending (the state is on record BEFORE the Gmail call). `recover` when it was already sending (a crash between the call and the record).
- *  A send can have two jobs: one the tick gave up on, still in the queue, and the retry. While one of them is running this send the other gets a no, and a recovery takes the send over in one write. */
-export async function claimSend(db: D1Database, id: number, eventId: number | null, now: number): Promise<{ ok: boolean; state: string; recover?: boolean }> {
-  const r = await db.prepare("UPDATE draft_sends SET state = 'sending', event_id = ?, updated_at = ? WHERE id = ? AND state = 'queued'").bind(eventId, now, id).run();
-  if (r.meta.changes) return { ok: true, state: 'sending' };
-  const taken = await db.prepare(`UPDATE draft_sends SET event_id = COALESCE(?, event_id), updated_at = ? WHERE id = ? AND state = 'sending'
-    AND NOT EXISTS (SELECT 1 FROM events WHERE id = draft_sends.event_id AND id IS NOT ? AND status = 'running' AND leased_until > ?)`).bind(eventId, now, id, eventId, now).run();
-  if (taken.meta.changes) return { ok: true, state: 'sending', recover: true };
+/** Which run of which job is speaking: the event and the lease it was pulled with. A job that is leased again is another run. */
+export interface Run { event_id?: unknown; lease_id?: unknown }
+const runOf = (r: Run) => ({ event: Number(r.event_id) || null, lease: typeof r.lease_id === 'string' && r.lease_id ? r.lease_id : null });
+const HOLDS = "EXISTS (SELECT 1 FROM events WHERE id = ? AND status = 'running' AND lease_id = ?)";   // the job is leased to this very run
+
+/** The runner asks to start: queued -> sending (the state is on record BEFORE the Gmail call). One Yes of the owner is one permission: `ok: true` comes only with this step, once, to the run that made it.
+ *  `recover`: an earlier attempt ended without a word, so the mail may be out. With `ok: true` (he said Yes again) look in the sent folder before sending. With `ok: false` the run that had the permission is gone and this one
+ *  only looks: it reports `sent` when the mail is there and `failed` when it is not, and never sends. `ok: false` alone: another run is at it, or the send is over.
+ *  A run that does not give its lease can start a send; it can never take one over. */
+export async function claimSend(db: D1Database, id: number, eventId: number | null, now: number, leaseId?: string | null): Promise<{ ok: boolean; state: string; recover?: boolean }> {
+  const { event, lease } = runOf({ event_id: eventId, lease_id: leaseId }), mine = event && lease ? { sql: ` AND ${HOLDS}`, args: [event, lease] } : { sql: '', args: [] };
   const row = await getSend(db, id);
-  return { ok: false, state: row?.state ?? 'missing' };
+  if (row?.state === 'queued') {
+    const r = await db.prepare(`UPDATE draft_sends SET state = 'sending', event_id = ?, lease_id = ?, updated_at = ? WHERE id = ? AND state = 'queued' AND lease_id IS ?${mine.sql}`)
+      .bind(event, mine.sql ? lease : '', now, id, row.lease_id ?? null, ...mine.args).run();
+    if (r.meta.changes) return { ok: true, state: 'sending', ...(row.lease_id != null ? { recover: true } : {}) };
+  } else if (row?.state === 'sending' && mine.sql) {
+    const r = await db.prepare(`UPDATE draft_sends SET event_id = ?, lease_id = ?, updated_at = ? WHERE id = ? AND state = 'sending'${mine.sql}
+      AND NOT EXISTS (SELECT 1 FROM events WHERE id = draft_sends.event_id AND id != ? AND status = 'running' AND leased_until > ? AND (draft_sends.lease_id = '' OR lease_id = draft_sends.lease_id))`)
+      .bind(event, lease, now, id, ...mine.args, event, now).run();
+    if (r.meta.changes) return { ok: false, state: 'sending', recover: true };
+  }
+  return { ok: false, state: (await getSend(db, id))?.state ?? 'missing' };
 }
 
 /** What a send has to do with the draft a card carries now: the approved one, a later version of it (the runner attaches a changed draft, then refuses), or another mail. */
@@ -206,11 +227,13 @@ export function relation(row: SendRow, d: DraftInfo | null): 'same' | 'newer' | 
 /** The runner's verdict, about the draft that was approved. sent: the card collapses to "Sent HH:MM → To" and the item is settled, but a card that carries another draft by now stays open and says an earlier one went out.
  *  refused/failed: the card returns with the reason (a changed draft arrives through attachDraft first); nothing on a card that moved on to another mail.
  *  A send on record as sent is never downgraded. A repeated report about one, whatever it says, only closes a card that still shows «Sending…» for it, with the time it went out.
+ *  A failure counts only from the run that has the send (`event_id` and `lease_id`, see recordVerdict); `stale`: it came from another one and changed nothing.
  *  `seen`: the verdict is a guess about the send as it was read (nobody took it in time), and nothing when it has moved on since. */
-export async function finishSend(db: D1Database, id: number, b: { state?: string; reason?: string; gmail_id?: string }, now: number, tz: string, seen?: Pick<SendRow, 'state' | 'updated_at'>): Promise<{ ok: boolean; item?: Item }> {
+export async function finishSend(db: D1Database, id: number, b: { state?: string; reason?: string; gmail_id?: string } & Run, now: number, tz: string, seen?: Pick<SendRow, 'state' | 'updated_at'>): Promise<{ ok: boolean; item?: Item; stale?: boolean }> {
   if (!['sent', 'refused', 'failed'].includes(String(b.state))) return { ok: false };
   const row = await recordVerdict(db, id, b, now, seen);
   if (!row) return { ok: false };
+  if (row === 'stale') return { ok: false, stale: true };
   const known = row.state === 'sent', sentAt = known ? row.sent_at ?? now : now;   // `row` is what the verdict was written over
   const state = known ? 'sent' : String(b.state), reason = known ? null : String(b.reason ?? '').slice(0, 300) || null;
   if (known) {
@@ -231,16 +254,22 @@ export async function finishSend(db: D1Database, id: number, b: { state?: string
   return { ok: true, item: (await getItem(db, row.user_id, row.item_id)) ?? undefined };
 }
 
-/** Writes the verdict over the row as it was read, and returns that row. «sent» wins over everything and is final: it comes back unwritten. Null: no such send, or not the one the caller saw. */
-async function recordVerdict(db: D1Database, id: number, b: { state?: string; reason?: string; gmail_id?: string }, now: number, seen?: Pick<SendRow, 'state' | 'updated_at'>): Promise<SendRow | null> {
-  const reason = String(b.reason ?? '').slice(0, 300) || null;
+/** Writes the verdict over the row as it was read, and returns that row. «sent» is a fact: it wins over everything, from any run, and is final (it comes back unwritten). Null: no such send, or not the one the caller saw.
+ *  A failure or a refusal is the word of one run. It counts from the run that has the send, or, while the send is still queued, from a run that holds its job now and is not the earlier attempt; else 'stale'. Only that word ends the attempt
+ *  (`lease_id` goes): after any other end the next claim is told to look in the sent folder. A run that does not give its lease is believed only about a send that no run with a lease has taken. */
+async function recordVerdict(db: D1Database, id: number, b: { state?: string; reason?: string; gmail_id?: string } & Run, now: number, seen?: Pick<SendRow, 'state' | 'updated_at'>): Promise<SendRow | 'stale' | null> {
+  const reason = String(b.reason ?? '').slice(0, 300) || null, { event, lease } = runOf(b);
+  const from: Guard = seen ? { sql: '1', args: [] } : !(event && lease) ? { sql: "IFNULL(lease_id, '') = ''", args: [] }
+    : { sql: `CASE WHEN state = 'queued' THEN NOT (event_id IS ? AND lease_id IS ?) AND ${HOLDS} ELSE event_id IS ? AND lease_id IS ? END`, args: [event, lease, event, lease, event, lease] };
+  const ended = !seen && event && lease ? "CASE WHEN state = 'queued' THEN lease_id END" : 'lease_id';
   for (let i = 0; i < 5; i++) {
     const row = await getSend(db, id);
     if (!row || (seen && (row.state !== seen.state || row.updated_at !== seen.updated_at))) return null;
     if (row.state === 'sent') return row;
+    if (b.state !== 'sent' && !(await db.prepare(`SELECT 1 AS x FROM draft_sends WHERE id = ? AND ${from.sql}`).bind(id, ...from.args).first())) return 'stale';
     const r = b.state === 'sent'
       ? await db.prepare("UPDATE draft_sends SET state = 'sent', reason = ?, gmail_id = COALESCE(?, gmail_id), updated_at = ?, sent_at = ? WHERE id = ? AND state != 'sent'").bind(reason, b.gmail_id ?? null, now, now, id).run()
-      : await db.prepare("UPDATE draft_sends SET state = ?, reason = ?, gmail_id = COALESCE(?, gmail_id), updated_at = ? WHERE id = ? AND state = ? AND updated_at = ? AND state != 'sent'").bind(b.state, reason, b.gmail_id ?? null, now, id, row.state, row.updated_at).run();
+      : await db.prepare(`UPDATE draft_sends SET state = ?, reason = ?, gmail_id = COALESCE(?, gmail_id), updated_at = ?, lease_id = ${ended} WHERE id = ? AND state = ? AND updated_at = ? AND state != 'sent' AND ${from.sql}`).bind(b.state, reason, b.gmail_id ?? null, now, id, row.state, row.updated_at, ...from.args).run();
     if (r.meta.changes) return row;
   }
   throw new Error(`send ${id} keeps changing, its result is not written`);

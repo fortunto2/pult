@@ -37,6 +37,7 @@ const finished = async (e: Env) => { await e.DB.prepare("UPDATE events SET statu
 const failOnce = (e: Env, re: RegExp, skip = 0) => {
   const prepare = e.DB.prepare.bind(e.DB); let n = 0;
   e.DB.prepare = sql => { if (re.test(sql) && n++ === skip) throw new Error('D1 is busy'); return prepare(sql); };
+  return () => assert.ok(n > skip, `nothing matched ${re}`);   // call it at the end: the failure has happened
 };
 
 test('a message whose answer was lost is one job, and stays in the session it was queued in', async () => {
@@ -164,7 +165,7 @@ const draft = { account: 'work', id: 'r-1', to: 'Ann <ann@example.com>', cc: '',
 test('a tap delivered again after it was taken back changes nothing, and neither does an Undo delivered again', async () => {
   const e = env();
   await api(e, '/items', { id: 'mail:1', title: 'Renew the domain?', actions: ['done', 'snooze_1h'], payload: { meta: { do: 'Decide', answers: [{ label: 'Yes', value: 'yes' }, { label: 'No', value: 'no' }] } } });
-  const it = await now(e), a = (n: number) => callbackData(it.short, `a${n}`, cardRev(it)), state = async () => { const i = await now(e); return [i.state, (i.payload as any).answer]; };
+  const it = await now(e), a = (n: number, of = it) => callbackData(it.short, `a${n}`, cardRev(of)), state = async () => { const i = await now(e); return [i.state, (i.payload as any).answer]; };
   const un = async () => callbackData(it.short, 'un', undoRev(await now(e))), yes = press(900, 'q1', a(0));
   await hook(e, yes);
   const undo = press(901, 'q2', await un());
@@ -172,7 +173,7 @@ test('a tap delivered again after it was taken back changes nothing, and neither
   await hook(e, undo);
   await hook(e, yes);
   assert.deepEqual(await state(), ['shown', undefined], 'the withdrawn answer does not come back');
-  await hook(e, press(902, 'q3', a(1)));
+  await hook(e, press(902, 'q3', a(1, await now(e))));
   await hook(e, undo);
   await hook(e, yes);
   assert.deepEqual(await state(), ['done', 'no'], 'the final answer stands');
@@ -182,6 +183,30 @@ test('a tap delivered again after it was taken back changes nothing, and neither
   await e.DB.prepare("UPDATE items SET state = 'shown', snooze_until = NULL").run();   // it woke up
   await hook(e, later);
   assert.equal((await now(e)).state, 'shown', 'the plain buttons count once too');
+});
+
+test('a second press of an answer that arrives after the Undo, or after the card was reopened, answers nothing', async () => {
+  const e = env(), post = (title: string) => api(e, '/items', { id: 'mail:1', title, actions: ['done'], payload: { meta: { do: 'Decide', answers: [{ label: 'Yes', value: 'yes' }] } } });
+  const yes = async () => { const i = await now(e); return callbackData(i.short, 'a0', cardRev(i)); }, state = async () => (await now(e)).state;
+  let id = 900;
+  const tap = (data: string) => { id++; return hook(e, press(id, `q${id}`, data)); }, undo = async () => { const i = await now(e); await tap(callbackData(i.short, 'un', undoRev(i))); };
+  await post('Renew the domain?');
+  const old = await yes();
+  await tap(old); await undo(); await tap(old);
+  assert.equal(await state(), 'shown', 'the withdrawn answer does not come back');
+  const second = await yes();
+  await tap(second);
+  assert.equal(await state(), 'done', 'the buttons the card has now work');
+  await post('Delete the domain?'); await post('Renew the domain?');
+  await tap(second);
+  assert.equal(await state(), 'shown', 'the same question, asked again after another one');
+
+  for (const data of [await yes(), callbackData((await now(e)).short, 'done')]) {   // the second press has read the open card and is about to write
+    const batch = e.DB.batch.bind(e.DB);
+    e.DB.batch = (async (l: never[]) => { e.DB.batch = batch as never; await tap(await yes()); await undo(); return batch(l); }) as never;
+    await tap(data);
+    assert.equal(await state(), 'shown');
+  }
 });
 
 test('two deliveries of one answer at the same time, with an Undo between them, are one answer', async () => {
@@ -226,15 +251,16 @@ test('a send whose job is stored is never reported as not queued; one whose job 
   const phase = async (e: Env) => ((await now(e)).payload as any).draft_state.s;
   const insert = /^INSERT INTO events/, said = () => stub.calls.filter(c => c.method === 'answerCallbackQuery').at(-1)!.body.text;
   /** The insert goes through and its answer is lost. */
-  const loseAnswer = (e: Env) => { const prepare = e.DB.prepare.bind(e.DB); e.DB.prepare = sql => !insert.test(sql) ? prepare(sql) : { bind: (...a: unknown[]) => ({ run: async () => { await prepare(sql).bind(...a).run(); throw new Error('D1 is busy'); } }) } as never; };
+  const loseAnswer = (e: Env) => { const prepare = e.DB.prepare.bind(e.DB); let hit = false; e.DB.prepare = sql => !insert.test(sql) ? prepare(sql) : { bind: (...a: unknown[]) => ({ run: async () => { await prepare(sql).bind(...a).run(); hit = true; throw new Error('D1 is busy'); } }) } as never; return () => assert.ok(hit); };
 
   for (const [what, broken] of [
     ['the answer to the insert was lost', loseAnswer],
     ['the look at the other jobs of the card failed', (e: Env) => failOnce(e, /FROM events WHERE user_id = \? AND item_id/)],
   ] as const) {
     const { e, yes } = await ready();
-    broken(e);
+    const happened = broken(e);
     assert.equal((await hook(e, yes)).status, 200, what);
+    happened();
     assert.deepEqual([(await events(e)).map(x => x.action), await send(e), await phase(e), said()], [['send_draft'], 'queued', 'sending', 'sending'], what);
   }
 

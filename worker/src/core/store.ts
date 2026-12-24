@@ -42,7 +42,7 @@ export async function listItems(db: D1Database, userId: number, f: { state?: str
 // `changes() > 0`: only when the conditional update and its log row right before it in the batch went through.
 const writeAll = (db: D1Database, i: Item, reopen: boolean) =>
   db.prepare(`UPDATE items SET kind=?, urgency=?, last_seen=?, source=?, title=?, body=?, actions=?, payload=?, origin_user=?, loud=?, custom=?
-    ${reopen ? ", state='new', first_seen=?, shown_at=NULL, snooze_until=NULL, closed_at=NULL, working=NULL, expires_at=?, loud_sent_at=NULL, folded_at=NULL, msg_state=CASE WHEN msg_state='gone' THEN 'none' ELSE msg_state END, tg_message_id=CASE WHEN msg_state='gone' THEN NULL ELSE tg_message_id END" : ''}
+    ${reopen ? ", gen=gen+1, state='new', first_seen=?, shown_at=NULL, snooze_until=NULL, closed_at=NULL, working=NULL, expires_at=?, loud_sent_at=NULL, folded_at=NULL, msg_state=CASE WHEN msg_state='gone' THEN 'none' ELSE msg_state END, tg_message_id=CASE WHEN msg_state='gone' THEN NULL ELSE tg_message_id END" : ''}
     WHERE user_id=? AND id=? AND hash=? AND changes() > 0`)
     .bind(i.kind, i.urgency, i.last_seen, i.source, i.title, i.body, JSON.stringify(i.actions), J(i.payload), i.origin_user, i.loud ? 1 : 0, JSON.stringify(i.custom),
       ...(reopen ? [i.first_seen, i.expires_at] : []), i.user_id, i.id, i.hash);
@@ -87,8 +87,8 @@ export async function applyAction(db: D1Database, item: Item, action: string, no
   const t = transition(item, action, now, by, tz);
   if (!t) return null;
   const res = await db.batch([
-    db.prepare(`UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL WHERE user_id = ? AND id = ? AND state = ?${updateKey ? ONCE : ''}`)
-      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, item.user_id, item.id, item.state, ...(updateKey ? [updateKey] : [])),
+    db.prepare(`UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL WHERE user_id = ? AND id = ? AND state = ? AND gen = ?${updateKey ? ONCE : ''}`)
+      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, item.user_id, item.id, item.state, item.gen ?? 0, ...(updateKey ? [updateKey] : [])),
     logStmt(db, t.log, updateKey),
   ]);
   return res[0].meta.changes ? t.item : null;
@@ -128,10 +128,20 @@ export async function renderable(db: D1Database, userId: number): Promise<Item[]
 }
 
 // --- message bookkeeping, driven by the result of each Telegram op ---
-export async function claimSend(db: D1Database, i: Item): Promise<boolean> {
-  const r = await db.prepare("UPDATE items SET msg_state = 'sending' WHERE user_id = ? AND id = ? AND msg_state = ? AND state IN ('new','shown')")
-    .bind(i.user_id, i.id, i.msg_state).run();
+export async function claimSend(db: D1Database, i: Item, now: number): Promise<boolean> {
+  const r = await db.prepare("UPDATE items SET msg_before = msg_state, msg_claimed_at = ?, msg_state = 'sending' WHERE user_id = ? AND id = ? AND msg_state = ? AND state IN ('new','shown')")
+    .bind(now, i.user_id, i.id, i.msg_state).run();
   return r.meta.changes > 0;
+}
+/** Longer than the longest batch of messages with its gaps: a claim older than this belongs to a worker that is gone. */
+export const MSG_CLAIM_MS = 10 * 60e3;
+const deadClaim = (i: Item, now: number) => i.msg_state === 'sending' && now - (i.msg_claimed_at ?? 0) > MSG_CLAIM_MS;
+/** The worker stopped between the claim and the record of the message: the card goes back to what it showed before and is rendered again. At worst the owner sees it twice; without this he never sees it. True when there was one. */
+export async function dropDeadClaims(db: D1Database, items: Item[], now: number): Promise<boolean> {
+  const dead = items.filter(i => deadClaim(i, now));
+  for (const i of dead) await db.prepare("UPDATE items SET msg_state = COALESCE(msg_before, CASE WHEN tg_message_id IS NULL THEN 'none' ELSE 'live' END), rendered_hash = NULL WHERE user_id = ? AND id = ? AND msg_state = 'sending' AND msg_claimed_at IS ?")
+    .bind(i.user_id, i.id, i.msg_claimed_at ?? null).run();
+  return dead.length > 0;
 }
 export async function releaseClaim(db: D1Database, i: Item): Promise<void> {
   await db.prepare("UPDATE items SET msg_state = ? WHERE user_id = ? AND id = ? AND msg_state = 'sending'")
@@ -293,13 +303,13 @@ export async function setUrgency(db: D1Database, item: Item, urgency: string, no
 const draftIn = (payload: unknown) => JSON.stringify((payload as { draft?: unknown } | null)?.draft ?? null);
 /** Null when the card moved on: another state, or not the question (its revision) and draft `item` was read with. The UPDATE itself is conditional on the exact content that was compared. */
 export async function applySettle(db: D1Database, item: Item, t: { item: Item; log: LogRow }, ui: Record<string, unknown> = {}, updateKey?: string): Promise<Item | null> {
-  const cur = await db.prepare('SELECT hash, payload FROM items WHERE user_id = ? AND id = ?').bind(item.user_id, item.id).first<{ hash: string; payload: string | null }>();
-  if (!cur || cardRev({ ...item, hash: cur.hash, payload: cur.payload ? JSON.parse(cur.payload) : null }) !== cardRev(item)
+  const cur = await db.prepare('SELECT hash, payload, gen FROM items WHERE user_id = ? AND id = ?').bind(item.user_id, item.id).first<{ hash: string; payload: string | null; gen: number }>();
+  if (!cur || cardRev({ ...item, hash: cur.hash, gen: cur.gen, payload: cur.payload ? JSON.parse(cur.payload) : null }) !== cardRev(item)
     || draftIn(cur.payload ? JSON.parse(cur.payload) : null) !== draftIn(item.payload)) return null;
   const payload = { ...((cur.payload ? JSON.parse(cur.payload) : {}) as Record<string, unknown>), ...ui };
   const res = await db.batch([
-    db.prepare(`UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL, payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = ? AND hash = ? AND payload IS ?${updateKey ? ONCE : ''}`)
-      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, JSON.stringify(payload), item.user_id, item.id, item.state, cur.hash, cur.payload, ...(updateKey ? [updateKey] : [])),
+    db.prepare(`UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL, payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = ? AND hash = ? AND payload IS ? AND gen = ?${updateKey ? ONCE : ''}`)
+      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, JSON.stringify(payload), item.user_id, item.id, item.state, cur.hash, cur.payload, cur.gen, ...(updateKey ? [updateKey] : [])),
     logStmt(db, t.log, updateKey),
   ]);
   return res[0].meta.changes ? { ...t.item, payload } : null;
@@ -307,13 +317,13 @@ export async function applySettle(db: D1Database, item: Item, t: { item: Item; l
 export async function lastLog(db: D1Database, item: Item): Promise<(LogRow & { n: number }) | null> {
   return db.prepare('SELECT n, user_id, item_id, at, from_state, to_state, by, note FROM item_log WHERE user_id = ? AND item_id = ? ORDER BY n DESC LIMIT 1').bind(item.user_id, item.id).first<LogRow & { n: number }>();
 }
-/** Takes back the transition `u` was made from, log row `n`: nothing when anything was logged on the card after it. */
+/** Takes back the transition `u` was made from, log row `n`: nothing when anything was logged on the card after it, or the question was asked again since `item` was read. The question that is open again is a new asking of it. */
 export async function applyUndo(db: D1Database, item: Item, u: { item: Item; log: LogRow }, n: number, updateKey?: string): Promise<boolean> {
   const res = await db.batch([
-    db.prepare(`UPDATE items SET state = ?, snooze_until = NULL, closed_at = NULL, working = NULL, msg_state = CASE WHEN msg_state = 'collapsed' THEN 'live' ELSE msg_state END,
+    db.prepare(`UPDATE items SET gen = gen + 1, state = ?, snooze_until = NULL, closed_at = NULL, working = NULL, msg_state = CASE WHEN msg_state = 'collapsed' THEN 'live' ELSE msg_state END,
       payload = json_remove(COALESCE(payload, '{}'), '$.ui_undo', '$.ui_effort', '$.drop_reason', '$.answer', '$.answer_label'), rendered_hash = NULL
-      WHERE user_id = ? AND id = ? AND state = ? AND (SELECT MAX(n) FROM item_log WHERE user_id = items.user_id AND item_id = items.id) = ?${updateKey ? ONCE : ''}`)
-      .bind(u.item.state, item.user_id, item.id, item.state, n, ...(updateKey ? [updateKey] : [])),
+      WHERE user_id = ? AND id = ? AND state = ? AND gen = ? AND (SELECT MAX(n) FROM item_log WHERE user_id = items.user_id AND item_id = items.id) = ?${updateKey ? ONCE : ''}`)
+      .bind(u.item.state, item.user_id, item.id, item.state, item.gen ?? 0, n, ...(updateKey ? [updateKey] : [])),
     logStmt(db, u.log, updateKey),
   ]);
   return res[0].meta.changes > 0;

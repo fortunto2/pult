@@ -64,8 +64,8 @@ export function digest14(text: string): string {
   return (2 ** 32 * (0x1fffff & b) + (a >>> 0)).toString(16).padStart(14, '0');
 }
 /** The revision a positional button (an answer a0..a2, a custom c1..c3) is drawn for: the content hash plus `meta`, which holds the question and its answers and is not in that hash.
- *  The button carries it, so a press on an older keyboard never reads the current list. */
-export const cardRev = (item: Item): string => digest14(`${item.hash}\n${JSON.stringify(metaOf(item))}`);
+ *  The button carries it, so a press on an older keyboard never reads the current list. `gen` tells apart two askings of the same question: after an Undo or a reopen a late press of the first one answers nothing. */
+export const cardRev = (item: Item): string => digest14(`${item.hash}\n${JSON.stringify(metaOf(item))}${item.gen ? `\n${item.gen}` : ''}`);
 
 /** The decision card's keyboard rows for one menu state. `extras` = the details button, other custom buttons, link, copy: the first three are shown. */
 export function decisionRows(item: Item, menu: Menu, extras: GButton[], ctx: GrammarCtx = {}): GButton[][] {
@@ -94,7 +94,7 @@ export function decisionRows(item: Item, menu: Menu, extras: GButton[], ctx: Gra
 }
 
 /** Which closing tap an Undo belongs to: each sets its own `ui_undo`, so an Undo delivered late never takes back the tap after it. */
-export const undoRev = (item: Item): string => digest14(`undo ${(item.payload as { ui_undo?: number } | null)?.ui_undo ?? ''}`);
+export const undoRev = (item: Item): string => digest14(`undo ${item.gen ?? 0} ${(item.payload as { ui_undo?: number } | null)?.ui_undo ?? ''}`);
 /** The collapsed line's buttons: undo for a minute, and for a card whose cost was unknown the effort question for two (stored for the mirror). */
 export function afterRows(item: Item, now: number): GButton[][] {
   const p = (item.payload ?? {}) as { ui_undo?: number; ui_effort?: number; effort?: number };

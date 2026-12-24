@@ -10,7 +10,8 @@ import { hourly } from './hourly.ts';
 import { CORE_MIGRATIONS, migrate } from './migrations.ts';
 import type { ItemEvent } from './replies.ts';
 import { setProtected } from './protected.ts';
-import { attachDraft, attachReply, claimSend, expireStaleSends } from './drafts.ts';
+import { attachDraft, attachReply, expireStaleSends } from './drafts.ts';
+import { reconcile } from './reconcile.ts';
 import { enqueue, pull } from './queue.ts';
 import { getItem, itemLog, recentTaps, setDetail } from './store.ts';
 import { fakeTg, makeDb, noSleep, type Call } from './testkit.ts';
@@ -696,17 +697,129 @@ test('a draft that goes on in other messages has no Send, and an open question a
   assert.equal(b.r.events.length, 0);
 });
 
-test('a send with two jobs is run by one at a time; the other takes over only when the first is gone', async () => {
+const job = (r: Rig, id: number, s: string) => enqueue(r.db, { user_id: OWNER, session_id: s, text: `send_draft ${id}`, priority: 1, action: 'send_draft' }, T0);
+const lease = async (r: Rig, now: number) => { const e = (await pull(r.db, 'interactive', now))!; return { event_id: e.id, lease_id: e.lease_id! }; };
+const claim = async (r: Rig, id: number, run: object, now: number) => (await route(r, 'POST', `/owner/draft-send/${id}/claim`, run, now)).body;
+const holder = async (r: Rig) => ({ ...(await r.db.prepare('SELECT state, event_id, lease_id FROM draft_sends').first())! });
+const GO = { ok: true, state: 'sending' }, LOOK = { ok: false, state: 'sending', recover: true }, WAIT = { ok: false, state: 'sending' };
+
+test('a send with several jobs is started by one; another takes over only when that one is gone, only to look, and holds it then', async () => {
   const { r, yes } = await asked();
   await r.press(yes);
-  const id = queued(r), job = (s: string) => enqueue(r.db, { user_id: OWNER, session_id: s, text: `send_draft ${id}`, priority: 1, action: 'send_draft' }, T0);
-  const [one, two] = [await job('s1'), await job('s2')];
-  for (const n of [one, two]) assert.equal((await pull(r.db, 'interactive', T0 + MIN))!.id, n);
-  assert.deepEqual(await claimSend(r.db, id, one, T0 + MIN), { ok: true, state: 'sending' });
-  assert.deepEqual(await claimSend(r.db, id, two, T0 + MIN), { ok: false, state: 'sending' });
-  assert.deepEqual(await claimSend(r.db, id, one, T0 + MIN), { ok: true, state: 'sending', recover: true }, 'the same job asks again');
-  await r.db.prepare("UPDATE events SET status = 'failed' WHERE id = ?").bind(one).run();
-  assert.deepEqual(await claimSend(r.db, id, two, T0 + MIN), { ok: true, state: 'sending', recover: true });
+  const id = queued(r);
+  for (const s of ['s1', 's2', 's3']) await job(r, id, s);
+  const [one, two, three] = [await lease(r, T0 + MIN), await lease(r, T0 + MIN), await lease(r, T0 + MIN)];
+  assert.deepEqual(await claim(r, id, one, T0 + MIN), GO);
+  assert.deepEqual(await claim(r, id, two, T0 + MIN), WAIT);
+  assert.deepEqual(await claim(r, id, one, T0 + MIN), LOOK, 'the permission is given once, also to the same run');
+  await r.db.prepare("UPDATE events SET status = 'failed' WHERE id = ?").bind(one.event_id).run();
+  assert.deepEqual(await claim(r, id, two, T0 + MIN), LOOK);
+  assert.deepEqual(await holder(r), { state: 'sending', ...two });
+  assert.deepEqual(await claim(r, id, three, T0 + MIN), WAIT, 'the second one is alive');
+  assert.deepEqual(await claim(r, id, {}, T0 + MIN), WAIT, 'nobody takes a send over without saying who he is');
+  assert.deepEqual(await claim(r, id, { event_id: three.event_id }, T0 + MIN), WAIT);
+  assert.deepEqual(await holder(r), { state: 'sending', ...two });
+});
+
+test('the same job leased again is another run: it never gets the permission too, and only the run that has the send can report a failure', async () => {
+  const start = async () => {
+    const { r, yes } = await asked();
+    await r.press(yes);
+    const id = queued(r);
+    await job(r, id, 's1');
+    const first = await lease(r, T0 + MIN);
+    assert.deepEqual(await claim(r, id, first, T0 + MIN), GO);
+    const again = await lease(r, T0 + 10 * MIN);   // the first run is suspended and its lease ran out
+    assert.equal(again.event_id, first.event_id);
+    return { r, id, first, again };
+  };
+  const { r, id, first, again } = await start();
+  assert.deepEqual(await claim(r, id, again, T0 + 10 * MIN), LOOK);
+  assert.deepEqual(await claim(r, id, first, T0 + 10 * MIN), WAIT);
+  for (const run of [first, {}, { event_id: again.event_id }]) assert.equal((await done(r, id, { state: 'failed', reason: 'late', ...run }, T0 + 10 * MIN)).status, 409);
+  assert.deepEqual(await holder(r), { state: 'sending', ...again });
+  assert.equal((await carried(r)).s, 'sending');
+  assert.equal((await done(r, id, { state: 'sent', ...first }, T0 + 10 * MIN)).status, 200, 'that it went out is true whoever says it');
+  assert.deepEqual([(await sends(r))[0].state, (await r.get('gmail:1')).state], ['sent', 'done']);
+
+  const b = await start();   // the tick gives up on the first run, he says Yes again, and only then does the first run speak
+  assert.equal(await expireStaleSends(b.r.db, T0 + 60 * MIN, TZ), 1);
+  await b.r.press(`v1:${(await b.r.get('gmail:1')).short}:send_draft`, T0 + 61 * MIN);
+  assert.equal(await b.r.press(b.r.button(/^Yes, send/), T0 + 61 * MIN), 'sending');
+  assert.equal((await done(b.r, b.id, { state: 'failed', reason: 'late', ...b.first }, T0 + 61 * MIN)).status, 409);
+  assert.equal((await sends(b.r))[0].state, 'queued');
+  await b.r.db.prepare("UPDATE events SET status = 'failed'").run();
+  await job(b.r, b.id, 's2');
+  const next = await lease(b.r, T0 + 61 * MIN);
+  assert.deepEqual(await claim(b.r, b.id, { ...next, lease_id: 'forged' }, T0 + 61 * MIN), { ok: false, state: 'queued' });
+  assert.deepEqual(await claim(b.r, b.id, next, T0 + 61 * MIN), { ...GO, recover: true }, 'nobody knows how the first try ended: look before sending');
+  assert.equal((await done(b.r, b.id, { state: 'failed', reason: 'no network', ...next }, T0 + 62 * MIN)).status, 200);
+  assert.deepEqual([(await carried(b.r)).s, (await carried(b.r)).note, (await holder(b.r)).lease_id], ['failed', 'no network', null], 'its own word ends the attempt');
+});
+
+test('a runner that does not give its lease still sends and reports, but every retry is told to look first', async () => {
+  const { r, yes } = await asked();
+  await r.press(yes);
+  const id = queued(r);
+  assert.deepEqual(await claim(r, id, { event_id: 1 }, T0 + MIN), GO);
+  assert.equal((await done(r, id, { state: 'failed', reason: 'no network' })).status, 200);
+  await r.press(r.button('✉️ Send'), T0 + 3 * MIN);
+  await r.press(r.button(/^Yes, send/), T0 + 3 * MIN);
+  assert.deepEqual(await claim(r, id, { event_id: 2 }, T0 + 3 * MIN), { ...GO, recover: true });
+});
+
+test('a Yes that is being handled finds its question closed by a Cancel of the same mail on another card', async () => {
+  const { r, yes } = await asked();
+  for (const [id, d] of [['gmail:2', mail()], ['gmail:3', mail({ id: 'r-3', hash: 'c'.repeat(64) })]] as const) {
+    await r.post({ ...mailCard, id });
+    await attach(r, id, d);
+    await r.press(`v1:${(await r.get(id)).short}:send_draft`);
+  }
+  let said: unknown;
+  const two = `v1:${(await r.get('gmail:2')).short}:sn`, state = async (id: string) => ((await r.get(id)).payload as any).draft_state.s;
+  before(r, async () => { said = await r.press(two); });
+  assert.match(String(await r.press(yes)), /confirmation expired/);
+  assert.deepEqual([said, r.events.length, await sends(r)], ['cancelled', 0, []]);
+  assert.deepEqual([await state('gmail:1'), await state('gmail:2'), await state('gmail:3')], ['ready', 'ready', 'confirm'], 'another mail keeps its question');
+  assert.equal((await itemLog(r.db, OWNER, 'gmail:1')).at(-1)!.note, 'confirm cancelled');
+  assert.match(String(await r.press(`v1:${(await r.get('gmail:1')).short}:send_draft`)), /Really send/);
+  assert.equal(await r.press(r.button(/^Yes, send/)), 'sending', 'a fresh question can be answered');
+});
+
+test('an Undo that has checked its card and then waits takes nothing back when the card was asked and answered again', async () => {
+  const { db, post, press, button, get } = await setup();
+  await post(ask([YES, NO]));
+  await press(button('Yes'));
+  const undo = button(/Undo/), prepare = db.prepare.bind(db);
+  db.prepare = ((sql: string) => {   // it has compared its revision and is about to look at the log
+    if (!/^SELECT n, .* FROM item_log/.test(sql)) return prepare(sql);
+    db.prepare = prepare;
+    return { bind: (...a: unknown[]) => ({ first: async () => { await press(undo); await press(button('No')); return prepare(sql).bind(...a).first(); } }) };
+  }) as never;
+  await press(undo);
+  const it = await get('q:1');
+  assert.deepEqual([it.state, (it.payload as any).answer], ['done', 'no']);
+  assert.deepEqual((await recentTaps(db, OWNER, 0)).map(x => x.note), ['answer:no']);
+});
+
+test('a card whose message was being sent when the worker died is shown again, and its answers work', async () => {
+  for (const claimed of ['now', 'by the version before'] as const) {
+    const r = await setup(), { db, tg, post, press, button, get } = r;
+    await post(ask([YES, NO]));
+    await db.prepare("UPDATE items SET state = 'new', msg_state = 'collapsed'").run();   // it woke up: a new message replaces the old one
+    const send = tg.send, sent = () => tg.calls.filter(c => c.op === 'send').length, was = sent();
+    await new Promise<void>(died => { tg.send = () => { died(); return new Promise(() => undefined); }; void reconcile(db, tg, OWNER, T0, TZ, noSleep); });
+    tg.send = send;
+    assert.equal((await get('q:1')).msg_state, 'sending');
+    await reconcile(db, tg, OWNER, T0 + 5 * MIN, TZ, noSleep);
+    assert.equal(sent(), was, 'it may still be on its way');
+    if (claimed !== 'now') await db.prepare('UPDATE items SET msg_claimed_at = NULL, msg_before = NULL').run();
+    const ops = tg.calls.length;
+    await reconcile(db, tg, OWNER, T0 + 11 * MIN, TZ, noSleep);
+    assert.deepEqual(tg.calls.slice(ops).map(c => c.op), claimed === 'now' ? ['send', 'delete'] : ['edit']);
+    assert.equal((await get('q:1')).msg_state, 'live');
+    assert.equal(await press(button('Yes'), T0 + 12 * MIN), 'Yes');
+  }
 });
 
 test('a send that ends on a closed card never marks a draft attached in the same moment, and a closed card takes no draft', async () => {

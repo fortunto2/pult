@@ -37,6 +37,11 @@ export const CORE_MIGRATIONS: Migration[] = [
   // The Telegram update a tap came from, on the log line of the change it made: the same tap delivered again after an Undo changes nothing. NULL on every older line and on changes that come from no update.
   { id: 'core:0007_log_update_key', addColumns: [{ table: 'item_log', column: 'update_key', ddl: 'TEXT' }],
     sql: ['CREATE UNIQUE INDEX IF NOT EXISTS item_log_update_key ON item_log (update_key) WHERE update_key IS NOT NULL'] },
+  // `items.gen`: which asking of the question this is; an Undo and a reopen start the next one, and a button of an earlier one no longer answers. `msg_claimed_at`, `msg_before`: since when a message of the card is being
+  // sent and what the card showed before, so a claim whose worker died runs out. `draft_sends.lease_id`: the run that got the permission to send; '' = one that did not say, also every earlier attempt whose end nobody knows.
+  { id: 'core:0008_claims', addColumns: [{ table: 'items', column: 'gen', ddl: 'INTEGER NOT NULL DEFAULT 0' }, { table: 'items', column: 'msg_claimed_at', ddl: 'INTEGER' }, { table: 'items', column: 'msg_before', ddl: 'TEXT' },
+    { table: 'draft_sends', column: 'lease_id', ddl: 'TEXT' }],
+    sql: ["UPDATE draft_sends SET lease_id = '' WHERE state IN ('sending','failed') AND lease_id IS NULL"] },
   // Later core changes are appended here as `core:NNNN_name`, additive only, and never edit an entry that has shipped.
 ];
 

@@ -45,11 +45,14 @@ export async function draftRoute(req: Request, u: URL, env: Env, tg: Tg, tz: str
     const item = await getItem(env.DB, row.user_id, row.item_id);
     return json({ ...row, cap: sendCap(env), used_today: await sendsToday(env.DB, now, tz), task: row.task ? JSON.parse(row.task) : item && relation(row, draftOf(item)) === 'same' ? draftOf(item)!.task ?? null : null });   // the task that was approved with this mail, not the card's current one
   }
-  if (m[2] === 'claim' && req.method === 'POST') return json(await claimSend(env.DB, id, Number(((await req.json().catch(() => ({}))) as { event_id?: number }).event_id) || null, now));
+  if (m[2] === 'claim' && req.method === 'POST') {
+    const b = (await req.json().catch(() => ({}))) as { event_id?: number; lease_id?: string };
+    return json(await claimSend(env.DB, id, Number(b.event_id) || null, now, b.lease_id));
+  }
   if (m[2] === 'done' && req.method === 'POST') {
-    const r = await finishSend(env.DB, id, (await req.json().catch(() => ({}))) as { state?: string; reason?: string; gmail_id?: string }, now, tz);
+    const r = await finishSend(env.DB, id, (await req.json().catch(() => ({}))) as { state?: string; reason?: string; gmail_id?: string; event_id?: number; lease_id?: string }, now, tz);
     if (r.ok && r.item) await reconcile(env.DB, tg, owner, now, tz, sleep);
-    return json({ ok: r.ok }, r.ok ? 200 : 400);
+    return json({ ok: r.ok, ...(r.stale ? { error: 'another run has this send now' } : {}) }, r.ok ? 200 : r.stale ? 409 : 400);
   }
   return json({ error: 'not found' }, 404);
 }

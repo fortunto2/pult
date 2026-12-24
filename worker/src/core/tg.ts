@@ -57,7 +57,7 @@ export async function applyOps(tg: Tg, db: D1Database, ops: Op[], now: number, s
     const chat = op.item.user_id;
     try {
       if (op.kind === 'send') {
-        if (!(await claimSend(db, op.item))) continue;  // someone else is sending it
+        if (!(await claimSend(db, op.item, now))) continue;  // someone else is sending it
         try {
           const id = await tg.send(chat, { text: op.text!, pm: op.pm }, op.markup, !!op.silent);
           if (op.replaces) await tg.delete(chat, op.replaces).catch(() => undefined);  // the old message goes only after the new one is out; past 48 h it stays

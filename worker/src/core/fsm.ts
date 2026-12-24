@@ -115,9 +115,10 @@ export function settle(item: Item, to: 'done' | 'dropped' | 'snoozed', now: numb
   return { item: { ...item, state: to, snooze_until: to === 'snoozed' ? until : null, closed_at: to === 'snoozed' ? null : now, working: null }, log: log(item, now, item.state, to, by, note) };
 }
 
-/** Undo the last tap within a minute: back to the state it came from. `last` is the item's newest log row. */
+/** Undo the last tap within a minute: back to the state it came from. `last` is the item's newest log row, and it has to be the tap that `item` was closed by (`ui_undo` is its time plus the minute). */
 export function undone(item: Item, last: LogRow | null, now: number): { item: Item; log: LogRow } | null {
   if (!last || last.to_state !== item.state || !last.by.startsWith('user:') || now - last.at > UNDO_MS || !['new', 'shown'].includes(last.from_state ?? '')) return null;
+  if ((item.payload as { ui_undo?: number } | null)?.ui_undo !== last.at + UNDO_MS) return null;
   if (/^(sy_|send)/.test(last.note) || last.note === 'undo') return null;   // a sent mail is not undoable
   return { item: { ...item, state: last.from_state!, snooze_until: null, closed_at: null, working: null, rendered_hash: null }, log: log(item, now, item.state, last.from_state!, last.by, 'undo') };
 }

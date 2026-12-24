@@ -36,6 +36,8 @@ export interface Item {
   tg_message_id: number | null; msg_state: MsgState; rendered_hash: string | null;
   loud: boolean; loud_sent_at: number | null; bumped_at: number | null;
   working: string | null; custom: CustomAction[]; held?: number; folded_at?: number | null;
+  gen?: number;   // which asking of the question this is (grammar.ts cardRev): an Undo and a reopen start the next one
+  msg_claimed_at?: number | null; msg_before?: MsgState | null;   // while msg_state is 'sending'
 }
 
 // What a job sends: user_id comes from the key, never from the body.
