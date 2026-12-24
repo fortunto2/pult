@@ -145,6 +145,29 @@ def test_an_allowed_match_does_not_excuse_the_rest_of_a_binary_file(repo):
     assert sh(repo, "scripts/check-public.sh").returncode == 0
 
 
+REAL = "someone@" + "mail.test"   # in two pieces, or this file is a match itself
+
+
+@pytest.mark.parametrize("line", [f"write to a@example.com or {REAL}", f"{REAL}, a@example.org", f"a@example.com{'.priv' + 'ate.test'}", "a@example.com key " + "xoxb-" + "0a1b2c3d4e5f"])
+def test_a_fine_address_does_not_excuse_the_rest_of_its_line(repo, line):
+    (repo / ".git/hooks/pre-commit").unlink()
+    fine = "a@example.com, b@example.org, 1+me@users.noreply.github.com and noreply@mail.test\n"
+    (repo / "a.txt").write_text(fine)
+    sh(repo, "git", "add", "a.txt")
+    for mode in ([], ["--staged"], ["--history"]):
+        r = sh(repo, "scripts/check-public.sh", *mode)
+        assert r.returncode == 0, r.stdout + r.stderr
+    (repo / "a.txt").write_text(line + "\n")
+    sh(repo, "git", "add", "a.txt")
+    for mode in ([], ["--staged"]):
+        assert sh(repo, "scripts/check-public.sh", *mode).returncode == 1, mode
+    assert sh(repo, "git", "commit", "-qm", "two").returncode == 0
+    (repo / "a.txt").write_text(fine)
+    assert sh(repo, "git", "commit", "-qam", "three").returncode == 0
+    r = sh(repo, "scripts/check-public.sh", "--history")
+    assert r.returncode == 1 and "generic (history" in r.stdout
+
+
 @pytest.mark.parametrize("locale", ["C", "en_US.UTF-8"])
 @pytest.mark.parametrize("body", BINARY.values(), ids=BINARY.keys())
 def test_history_reads_binary_files_too(repo, body, locale):

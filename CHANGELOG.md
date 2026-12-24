@@ -25,6 +25,7 @@ Semantic versions. A core change is made here first; a private layer bumps its s
 - A mail that went out always closes its card. The send was recorded first and the card settled after it, so a worker that stopped in between, or lost its writes to another job, left the card on «Sending…» with no buttons, and a repeated report returned early. Now the repeated report closes it with the time the mail went out, and so does the hourly tick when nobody reports again. A recorded send is still never downgraded, whatever the later report says.
 - A forwarded message reaches no command. Commands were looked at first, so forwarding a text that begins with `/appwrite on`, `/stop` or an extension's command ran it as the owner's order. A forward now goes past every command, core, extension or override, and gets its restricted run like any other. For an extension: `ownerMessage` now also receives forwards whose text starts with a slash, with `forwarded: true`.
 - A plugin's `chat_answer` that removes every line is obeyed. It returned `""`, `session-run` took that for «no opinion» and sent the original answer with everything the plugin had just removed. Only `None` keeps the text now, as documented; for `""` the owner reads «(empty answer)».
+- `check-public.sh` judges each e-mail address on its own. A fine one (`example.com`, a noreply) excused its whole line, so a private address or a token next to it passed the pre-commit hook, the tree scan and `--history`. `make release` can now stop on such a line in an older commit.
 
 ## 0.8.0 (2026-12-24)
 

@@ -18,6 +18,7 @@ TMP="$(mktemp -d)" || exit 2
 trap 'rm -rf "$TMP"' EXIT
 fail() { echo "check-public: $1; refusing" >&2; exit 2; }
 
+EMAIL='[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
 GENERIC=(
   '[A-Za-z0-9-]+\.workers\.dev'
   '[A-Za-z0-9-]+\.pages\.dev'
@@ -32,11 +33,12 @@ GENERIC=(
   '-----BEGIN [A-Z ]*PRIVATE KEY-----'
   '/Users/[A-Za-z0-9._-]+/'
   '/home/[A-Za-z0-9._-]+/'
-  '[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+  "$EMAIL"
 )
 # History lines carry no path to match scrub-allow.txt against, so its fixtures are listed here as content patterns (epoch seconds in tests, all-zero and sequential short ids).
 HISTORY_FINE='1[0-9]{9}[,}) ]|0{10}|0123456789|^(\+\+\+|---) '
-ALLOW_EMAIL='(noreply|no-reply)@|@example\.(com|org)|@users\.noreply\.github\.com'
+# One address, never a line: a fine address says nothing about what stands next to it.
+ALLOW_EMAIL='(noreply|no-reply)@|@example\.(com|org)$|@users\.noreply\.github\.com$'
 # Commits already public whose author address is not a noreply one. History is not rewritten (tags are public);
 # each entry is a short hash, and the identity check below keeps the list from growing.
 KNOWN_AUTHOR_SLIPS='^(commit )?(21900ef|64eb711) '
@@ -72,6 +74,8 @@ allowed() {  # $1 path, $2 matching line
   return 1
 }
 
+other_emails() { grep -aoE -- "$EMAIL" | grep -aviE -- "$ALLOW_EMAIL"; }   # the addresses on stdin that are not known to be fine
+
 bad=0
 hits() {  # $1 file list, $2 regex, $3 extra grep flags: path NUL line:text
   # grep's 1 is "no match"; anything above it means a file or the pattern could not be read, and an unread file is not a clean one
@@ -83,7 +87,7 @@ scan() {  # $1 label, $2 regex, $3 extra grep flags
   # the first one is what ignores the case of a non-English name.
   { hits "$TMP/files" "$2" "${3:-}" && hits "$TMP/binary" "$2" "o${3:-}" && LC_ALL=C hits "$TMP/binary" "$2" "o${3:-}"; } > "$TMP/hits" || fail "the $1 scan failed"
   while IFS= read -r -d '' path && IFS= read -r text; do
-    if [ "$1" = generic ] && printf '%s' "$text" | grep -qiE -- "$ALLOW_EMAIL" && ! printf '%s' "$text" | grep -qE -- '[0-9]{8,}|workers\.dev|sk-|ghp_|AKIA|/Users/|/home/'; then continue; fi
+    [ "$2" = "$EMAIL" ] && [ -z "$(printf '%s' "$text" | other_emails)" ] && continue
     allowed "$path" "${text#*:}" && continue
     text="$path:$text"; printf '%s: %s\n' "$1" "${text:0:200}"; bad=1
   done < "$TMP/hits"
@@ -131,7 +135,8 @@ fi
 if [ "$HISTORY" = 1 ]; then
   for re in "${GENERIC[@]}"; do
     in_history "$re"
-    hist="$(LC_ALL=C grep -avE "$ALLOW_EMAIL" "$TMP/hits" | LC_ALL=C grep -avE "$HISTORY_FINE" | head -3 | LC_ALL=C cut -c1-200)"
+    if [ "$re" = "$EMAIL" ]; then hist="$({ other_emails < "$TMP/hits"; LC_ALL=C other_emails < "$TMP/hits"; } | LC_ALL=C sort -u | head -3)"
+    else hist="$(LC_ALL=C grep -avE "$HISTORY_FINE" "$TMP/hits" | head -3 | LC_ALL=C cut -c1-200)"; fi
     [ -n "$hist" ] && { printf 'generic (history, %s): %s\n' "$re" "$hist"; bad=1; }
   done
 fi
