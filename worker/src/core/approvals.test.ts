@@ -334,3 +334,70 @@ test('«Tomorrow» and «This evening» hold only on the day they were drawn', a
   assert.equal(await r.press(r.button('This evening'), noon + MIN), 'snoozed');
   assert.equal((await r.get('gmail:1')).snooze_until, Date.UTC(2026, 10, 19, 19, 0));
 });
+
+test('a custom button without a revision from the first life of a reopened card never runs what the new life put in its place', async () => {
+  const r = await setup();
+  const card = (label: string) => ({ id: 'mail:1', title: 'Offer', custom_actions: [{ label, instruction: `${label} it` }] });
+  await r.post(card('Accept'));
+  const old = `v1:${(await r.get('mail:1')).short}:c1`;
+  await r.press(`v1:${(await r.get('mail:1')).short}:done`);
+  await r.post(card('Decline'), T0 + 2 * MIN);
+  assert.equal((await r.get('mail:1')).state, 'shown');
+  assert.ok(!(await itemLog(r.db, OWNER, 'mail:1')).some(l => l.note === 'content changed'), 'the log knows the change only as a reopen');
+  assert.match(String(await r.press(old, T0 + 3 * MIN)), /out of date/);
+  assert.equal(r.events.length, 0);
+  assert.equal(await r.press(r.button('Decline'), T0 + 3 * MIN), 'started');
+});
+
+// Another mail differs by its account, its provider id or its content: each alone must stop a write about the first one.
+const OTHERS: [string, Record<string, unknown>][] = [['account', { account: 'home' }], ['id', { id: 'r-2' }], ['hash', { hash: 'b'.repeat(64), body: 'Monday works.' }]];
+/** The next batch (the phase write) is preceded by the runner attaching `over` to the card. */
+const swapBeforeWrite = (r: Rig, over: Record<string, unknown>, now = T0 + 2 * MIN) => {
+  const batch = r.db.batch.bind(r.db);
+  r.db.batch = (async (l: never[]) => { r.db.batch = batch as never; await attach(r, 'gmail:1', mail(over), now); return batch(l); }) as never;
+};
+const carried = async (r: Rig) => { const p = (await r.get('gmail:1')).payload as any; return { draft: p.draft, s: p.draft_state.s, note: p.draft_state.note }; };
+
+for (const [what, over] of OTHERS) test(`a draft with another ${what}, attached between the read and the write, keeps its own phase on every tap`, async () => {
+  const start = async (asked: boolean) => { const r = await setup(); await r.post(mailCard); await attach(r, 'gmail:1', mail()); if (asked) await r.press(r.button('✉️ Send')); return r; };
+  const send = await start(false), sendBtn = send.button('✉️ Send');
+  swapBeforeWrite(send, over);
+  await send.press(sendBtn);
+  assert.deepEqual(await carried(send), { draft: mail(over), s: 'ready', note: undefined }, 'Send');
+
+  const cancel = await start(true), no = `v1:${(await cancel.get('gmail:1')).short}:sn`;
+  swapBeforeWrite(cancel, over);
+  await cancel.press(no);
+  assert.deepEqual(await carried(cancel), { draft: mail(over), s: 'ready', note: undefined }, 'Cancel');
+
+  const yes = await start(true), yesBtn = yes.button(/^Yes, send/);
+  swapBeforeWrite(yes, over);
+  await yes.press(yesBtn);
+  assert.deepEqual(await carried(yes), { draft: mail(over), s: 'ready', note: undefined }, 'Yes');
+  assert.equal(yes.events.length, 1, 'the approved mail itself is on its way');
+});
+
+for (const [what, over] of OTHERS) test(`a verdict never writes the first mail back over a draft with another ${what}`, async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail());
+  await confirm(r);
+  swapBeforeWrite(r, over);
+  await done(r, queued(r), { state: 'refused', reason: 'a Bcc' });
+  const now = await carried(r);
+  assert.deepEqual(now.draft, mail(over));
+  assert.deepEqual([now.s, now.note], what === 'hash' ? ['refused', 'a Bcc'] : ['ready', undefined], 'only a later version of the same mail hears the verdict');
+});
+
+test('the note about an earlier mail lands on the draft the card carries at the write', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail());
+  await confirm(r);
+  await attach(r, 'gmail:1', mail({ id: 'r-2' }), T0 + 2 * MIN);
+  swapBeforeWrite(r, { id: 'r-3' });
+  await done(r, queued(r), { state: 'sent' });
+  const now = await carried(r);
+  assert.deepEqual([now.draft.id, now.s], ['r-3', 'ready']);
+  assert.match(now.note, /already sent/);
+});
