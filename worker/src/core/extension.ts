@@ -73,7 +73,7 @@ export interface Extension<X = object> {
 
 export const CORE_COMMANDS = ['start', 'help', 'commands', 'status', 'new', 'sessions', 'stop', 'open', 'later', 'app', 'appwrite'];
 export const CORE_ACTIONS = ['ask', 'reply', 'reply_draft', 'reply_fix', 'send_draft', 'c1', 'c2', 'c3'];
-export const CORE_EVENT_COLUMNS = ['id', 'user_id', 'item_id', 'action', 'created_at', 'priority', 'session_id', 'text', 'files', 'reply_to', 'status', 'attempts', 'stop_requested', 'leased_until', 'lease_id', 'acked_at', 'update_key', 'item_rev'];
+export const CORE_EVENT_COLUMNS = ['id', 'user_id', 'item_id', 'action', 'created_at', 'priority', 'session_id', 'text', 'files', 'reply_to', 'status', 'attempts', 'stop_requested', 'leased_until', 'lease_id', 'acked_at', 'update_key', 'item_rev', 'settle'];
 export const CORE_CALLBACKS = ['v1:', 'sw:'];
 
 const NAME = /^[a-z][a-z0-9_]{1,15}$/, CMD = /^[a-z][a-z0-9_]{0,31}$/, PREFIX = /^[a-z][a-z0-9_]{1,12}:$/, ACTION = /^[a-z][a-z0-9_]{1,31}$/, PANEL = /^[a-z0-9_-]{1,32}$/;

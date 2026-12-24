@@ -94,6 +94,8 @@ class FakeWorker:
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     w = FakeWorker()
+    for flag in sr.LEASE:   # one process per event in real life, one for all the tests here
+        monkeypatch.setitem(sr.LEASE, flag, False)
     (tmp_path / "key").write_text("k")
     wf = tmp_path / "wf.json"
     wf.write_text(json.dumps({"workflows": {"chat": {"cwd": str(tmp_path), "permission_mode": "bypassPermissions", "allowed_tools": None, "timeout_s": 30},
@@ -454,7 +456,7 @@ def test_a_quote_cannot_close_its_own_block_and_a_free_chat_message_stays_in_cha
 def test_details_answer_goes_inside_the_card_not_into_the_chat(env, monkeypatch):
     w, run, _ = env
     put = []
-    monkeypatch.setattr(sr, "put_detail", lambda item, text: put.append((item, text)) or True)
+    monkeypatch.setattr(sr, "put_detail", lambda item, text, rev=None: put.append((item, text)) or True)
     ev = {**CARD_EVENT, "text": "Gather the details for this card: what is in the mail. Read only.\n\n" + CARD_EVENT["text"]}
     assert run([init(), result("1. Mail from Sam\n2. Amount 400")], event=ev) == 0
     assert put == [("gmail:abc", "1. Mail from Sam\n2. Amount 400")]
@@ -867,7 +869,7 @@ def test_an_answer_the_chat_never_takes_still_ends_the_job_on_the_last_lease(env
     w, _, tmp = env
     down(monkeypatch, "/say")
     job = dict(item_id="mail:1", action="c1")
-    assert leased_again(tmp, monkeypatch, [init(), result("x")], attempts=1, **job) == (2, True) and w.acks() == []
+    assert leased_again(tmp, monkeypatch, [init(), result("x\nITEM-DONE")], attempts=1, **job) == (2, True) and w.acks() == []
     assert leased_again(tmp, monkeypatch, [init(), result("x")], attempts=3, **job) == (2, False)
     assert w.acks() == [{"status": "failed", "item_result": "reopen"}]
 
@@ -966,3 +968,56 @@ def test_a_job_nobody_can_run_gives_its_card_back(env):
     w, run, _ = env
     assert run([], event={"item_id": "mail:1", "action": "reply_fix"}) == 3
     assert w.acks() == [{"status": "failed", "item_result": "reopen"}]
+
+
+def test_what_an_older_runner_finished_is_not_run_again(env, monkeypatch):
+    w, _, tmp = env
+    (tmp / "state").mkdir(exist_ok=True)
+    (tmp / "state/completed-events.txt").write_text("6:1 7:1794540796737\n")
+    assert leased_again(tmp, monkeypatch, [init(), result("again")], attempts=2) == (0, False)
+    assert w.says() == [] and w.acks() == [{"status": "done"}]
+
+
+def test_a_message_the_network_kept_from_starting_comes_back(env, monkeypatch):
+    w, _, tmp = env
+    back = down(monkeypatch, "/sessions/s1")
+    assert leased_again(tmp, monkeypatch, [init(), result("hi")], attempts=1) == (2, False)
+    assert w.acks() == [], "not given up: nothing has run"
+    back()
+    assert leased_again(tmp, monkeypatch, [init(), result("hi")], attempts=2) == (0, True)
+    assert w.says()[-1]["text"] == "hi"
+
+
+def test_stop_pressed_after_the_last_heartbeat_starts_no_turn(env):
+    w, run, tmp = env
+    w.stop_after = 1   # the first beat is the one right before the turn
+    try:
+        assert run([init(), result("must not run")]) == 0
+    finally:
+        sr.LEASE["stop"] = False
+    assert not (tmp / "argv.json").exists() and w.acks() == [{"status": "stopped"}]
+
+
+def test_an_answer_given_while_background_work_runs_is_on_record(env, monkeypatch):
+    w, _, tmp = env
+    monkeypatch.setattr(sr, "ANSWER_GRACE_S", 0.1)
+    wf = json.loads((tmp / "wf.json").read_text())
+    wf["workflows"]["chat"]["timeout_s"] = 3
+    (tmp / "wf.json").write_text(json.dumps(wf))
+    seen, real = [], sr.record
+
+    def record(cfg, ev, rec):
+        real(cfg, ev, rec)
+        seen.append((len(w.says()), len(w.acks()), rec["parts"]))
+
+    monkeypatch.setattr(sr, "record", record)
+    leased_again(tmp, monkeypatch, [init(), result("first"), {"sleep": 20}], attempts=1)
+    assert seen[0] == (1, 0, []), "on record as soon as the answer is out"
+    assert any(parts for _, _, parts in seen[1:]), "the line about the cut work comes later, as a part of its own"
+
+
+def test_a_detail_names_the_revision_it_was_written_for(monkeypatch):
+    seen = []
+    monkeypatch.setattr(sr.subprocess, "run", lambda argv, **kw: seen.append(argv) or subprocess.CompletedProcess(argv, 0))
+    sr.put_detail("mail:1", "text", "abc")
+    assert seen[0][-3:] == ["mail:1", "--rev", "abc"]

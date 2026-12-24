@@ -29,7 +29,7 @@ export async function hourly(env: Env, tg: Tg, tz: string, now = Date.now()): Pr
   const owner = Number(env.CHAT_ID), users = new Set([owner, ...swept]);
   const errors: string[] = [];
   await settleAckIncidents(env.DB, owner, now).catch(() => 0);
-  await releaseCards(env.DB, owner, now).catch(e => console.error('releasing cards failed', e));
+  await releaseCards(env.DB, owner, now, tz).catch(e => console.error('releasing cards failed', e));
   await sweepStreams(env.DB, owner, now);   // one note per stream even when a job skipped the insert path
   for (const u of users) await foldStale(env.DB, u, now);   // before the render: the folded card's message goes in the same pass
   for (const u of users) errors.push(...(await reconcile(env.DB, tg, u, now, tz)).errors);

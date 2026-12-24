@@ -42,8 +42,8 @@ export const CORE_MIGRATIONS: Migration[] = [
   { id: 'core:0008_claims', addColumns: [{ table: 'items', column: 'gen', ddl: 'INTEGER NOT NULL DEFAULT 0' }, { table: 'items', column: 'msg_claimed_at', ddl: 'INTEGER' }, { table: 'items', column: 'msg_before', ddl: 'TEXT' },
     { table: 'draft_sends', column: 'lease_id', ddl: 'TEXT' }],
     sql: ["UPDATE draft_sends SET lease_id = '' WHERE state IN ('sending','failed') AND lease_id IS NULL"] },
-  // The revision of the card a job was queued for: an old job never closes the content that replaced it. NULL on every older row and on jobs an extension queues by itself.
-  { id: 'core:0009_item_rev', addColumns: [{ table: 'events', column: 'item_rev', ddl: 'TEXT' }] },
+  // `item_rev`: the revision of the card a job was queued for, an old job never closes the content that replaced it; NULL on every older row. `settle`: what the finished job says about its card, until the card has been told.
+  { id: 'core:0009_item_rev', addColumns: [{ table: 'events', column: 'item_rev', ddl: 'TEXT' }, { table: 'events', column: 'settle', ddl: 'TEXT' }] },
   // Later core changes are appended here as `core:NNNN_name`, additive only, and never edit an entry that has shipped.
 ];
 

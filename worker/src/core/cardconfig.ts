@@ -12,8 +12,8 @@ export interface CardConfig {
   glyphs: Record<string, string>;
   /** groups whose open cards get the reply-draft button. Empty = the button is never offered. */
   replyGroups: string[];
-  /** the runner has a plugin that registers `reply_fix` and rewrites a drafted answer. false: no Fix button, and a reply to such a card is an ordinary card reply. */
-  fix: boolean;
+  /** the runner has a plugin that registers `reply_fix` and rewrites a drafted answer (the default). false: no Fix button, and a reply to such a card is an ordinary card reply. */
+  fix?: boolean;
   /** the card's own verb for the primary button when meta.verb is absent: [what meta.do starts with, the verb]. */
   verbByStem: [RegExp, string][];
   /** a card whose own action matches this is an answer: the reply button becomes the primary one. */

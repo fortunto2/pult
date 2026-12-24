@@ -39,6 +39,8 @@ const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replac
 export const callbackData = (short: string, action: string, rev?: string) => `v1:${short}:${rev ? `${rev}:` : ''}${action}`;
 const payloadOf = (item: Item) => (item.payload ?? {}) as { fix?: string; start?: number; link?: string; source_label?: string; detail?: string; copy?: string; links?: Record<string, string> };
 const PM_MAX = 4000;
+/** The note whose text this item goes on with (bot-say cuts a long one into `key`, `key.2`, ...). */
+export const partOf = (item: Item) => (item.payload as { part_of?: string } | null)?.part_of;
 
 export { linkify };
 export const SNOOZE_MENU = 'snooze_menu', SNOOZE_BACK = 'snooze_back', REVEAL = 'reveal', STALE = 'stale';
@@ -101,7 +103,7 @@ function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number
   if (copy) copyBtn.push({ text: S.copy_btn, copy_text: { text: copy.slice(0, 256) } });
   if (item.kind === 'incident' && fix) copyBtn.unshift({ text: S.copy_cmd_btn, copy_text: { text: fix.slice(0, 256) } });
   const rows: Button[][] = [];
-  const fixer: Button[] = cards.fix ? [{ text: S.fix_btn, callback_data: callbackData(item.short, 'fix_draft') }] : [];
+  const fixer: Button[] = cards.fix !== false ? [{ text: S.fix_btn, callback_data: callbackData(item.short, 'fix_draft') }] : [];
   const draft = draftOf(item), ph = phaseOf(item).s;
   const whole = !!draft && sendable(item, x.now ?? Date.now(), x.tz ?? 'UTC');   // no Send and no Yes under a mail that is not all there
   if (GRAMMAR && item.kind === 'decision') {   // one grammar for every decision card (grammar.ts)
@@ -345,7 +347,8 @@ export function render(items: Item[], now: number, opts: RenderOpts = {}): Op[] 
     // A decision that appeared after this message went out: re-send the inbox below it, silently (the decision is what rings).
     // Debounced on the last bump only, so a batch of decisions moves the inbox once and the rest wait two minutes.
     const since = Math.max(item.bumped_at ?? 0, item.shown_at ?? 0);
-    const fresh = item.kind === 'inbox' && now - (item.bumped_at ?? 0) >= BUMP_DEBOUNCE_MS && decisions.some(d => open(d) && d.first_seen > since);
+    const inParts = items.some(i => partOf(i) === item.id) || !!partOf(item);   // moving a note of several messages would send all of them again
+    const fresh = item.kind === 'inbox' && !inParts && now - (item.bumped_at ?? 0) >= BUMP_DEBOUNCE_MS && decisions.some(d => open(d) && d.first_seen > since);
     if (fresh) ops.push(sendOp(item, true, 'bump', item.tg_message_id ?? undefined));
     else if (item.rendered_hash !== rk(item, heldFor(item))) ops.push(editOp(item));
   }

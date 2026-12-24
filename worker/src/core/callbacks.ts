@@ -58,7 +58,7 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
     return text;
   }
   if (action === 'send_draft' || action === 'sn' || action === 'fix_draft' || sy) {   // send on confirm: only on a card that carries a draft; not in the item's action list on purpose
-    if (action === 'fix_draft') return answer(S.fix_prompt);
+    if (action === 'fix_draft') return answer(cards.fix === false ? S.not_allowed : S.fix_prompt);
     if (action !== 'sn' && (!sessions || !enqueue)) return answer(S.queue_off_send);
     // Only what is on the owner's screen in full can be sent: a mail that does not fit has no Yes, and a Yes counts only while the message shows this very question.
     const ph = phaseOf(item).s;
@@ -131,6 +131,7 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
     const own = enqueue && ((e: ItemEvent, op?: string) => {
       const what = digest14(JSON.stringify([e.action, e.item?.id, e.text])), n = (nth.get(what) ?? 0) + 1;
       nth.set(what, n);
+      if (e.item?.id === item.id) e = { ...e, item: { rev: cardRev(item), ...e.item } };   // the handler read this card, whatever a feed writes while it works
       return enqueue(e, op ? `op:${op}` : n > 1 ? `${what}:${n}` : what);
     });
     const toast = await cards.onAction?.({ db, tg, item, action, now, tz, owner, name: who.name, enqueue: own });

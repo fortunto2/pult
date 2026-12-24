@@ -46,13 +46,11 @@ export async function sessionsRoute(req: Request, u: URL, env: Env, deps: { tg: 
     const b = await body();
     const status = b.status === 'failed' ? 'failed' : b.status === 'stopped' ? 'stopped' : b.status === 'requeue' ? 'requeue' : 'done';
     const ev = await getEvent(env.DB, id);
-    const first = await finish(env.DB, id, lease(b), status, now);
-    // the same ack again, its answer was lost: the runner did nothing wrong, and what the first one left undone on the card is done now
-    const ok = first || (!!lease(b) && ev?.lease_id === lease(b) && ev?.status === status);
-    // a card's job is over: ITEM-DONE closes the card, anything else puts it back on the owner's list
-    if (ok && ev?.item_id && (b.item_result === 'done' || b.item_result === 'reopen')) {
-      if (await settleJob(env.DB, ev, b.item_result, now, tz)) await reconcile(env.DB, deps.tg, ev.user_id, now, tz);
-    }
+    // the card's job is over: ITEM-DONE closes the card, anything else puts it back on the owner's list. Only a job that went well can close it
+    const settle = ev?.item_id && status !== 'requeue' && (b.item_result === 'done' || b.item_result === 'reopen') ? (status === 'done' ? b.item_result : 'reopen') : null;
+    const first = await finish(env.DB, id, lease(b), status, now, settle);
+    const ok = first || (!!lease(b) && ev?.lease_id === lease(b) && ev?.status === status);   // the same ack again, its answer was lost: the runner did nothing wrong, and the first verdict stands
+    if (ok && ev && await settleJob(env.DB, id, now, tz)) await reconcile(env.DB, deps.tg, ev.user_id, now, tz);
     if (first && ev && deps.onAck) await deps.onAck(ev, { status, body: b }).catch(e => console.error('onAck failed', e));   // an extension's follow-up never fails the ack
     return json({ ok });
   }

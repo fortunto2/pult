@@ -40,7 +40,7 @@ export async function replyEvent(db: D1Database, tg: Tg, q: { userId: number; na
   // A reply to a card that carries a drafted answer is an instruction to REWRITE it: its own action, the text (or the voice note) is the instruction.
   // The mark on the card keeps which of the two it was: when the job could not be stored, the same reply comes again and finds the card «working», no longer open.
   const mark = q.updateKey && `fix ${q.updateKey}`, again = !!mark && await markedOnce(db, item, mark);
-  const fix = again || (cards.fix && item.kind === 'decision' && ['new', 'shown'].includes(item.state) && (!!draftOf(item) || !!replyOf(item)));
+  const fix = again || (cards.fix !== false && item.kind === 'decision' && ['new', 'shown'].includes(item.state) && (!!draftOf(item) || !!replyOf(item)));
   const files = q.files ?? [], said = q.text.trim() || (files.some(f => f.kind === 'voice') ? S.voice_note : files.map(f => `📎 ${f.name ?? f.kind}`).join(', '));
   if (!(again && isWorking(item)) && await applyWork(db, item, fix ? t('fixing', { said }).slice(0, 80) : said, now, `user:${q.userId}`, 'reply', false, fix ? mark : q.updateKey)) {
     await showWorking(db, tg, q.userId, now, tz);

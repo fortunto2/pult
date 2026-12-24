@@ -176,9 +176,15 @@ def recorded(cfg: Cfg, ev: dict) -> dict | None:
     """What this Mac has already done for the event: its verdict and the parts of the answer that are not in the chat yet. None: the event has not run here."""
     try:
         rec = json.loads(record_file(cfg, ev).read_text())
+        return rec if isinstance(rec, dict) else None
     except (OSError, ValueError):
-        return None
-    return rec if isinstance(rec, dict) else None
+        pass
+    try:   # AI-NOTE: the list of the runner before 0.9, which kept no verdict; can go once no event from before the update is left
+        if f"{ev['id']}:{ev.get('created_at')}" in (cfg.state / "completed-events.txt").read_text().split():
+            return {"status": "done", "item_result": None, "parts": []}
+    except OSError:
+        pass
+    return None
 
 
 def record(cfg: Cfg, ev: dict, rec: dict) -> None:
@@ -308,14 +314,31 @@ def deliver(cfg: Cfg, ev: dict, rec: dict) -> bool:
             return True
         except (OSError, ValueError) as e:
             print(f"event {ev['id']}: the answer or its ack did not go out: {e!r}", file=sys.stderr)
+            if LEASE["lost"]:   # somebody else delivers it now
+                return False
             if wait is not None:
                 time.sleep(wait)
     if rec["parts"] and int(ev.get("attempts") or 0) >= MAX_ATTEMPTS:   # no lease after this one: the card at least must not wait for an answer that cannot be sent
         try:
-            ack_event(cfg, ev, "failed", **kw)
+            ack_event(cfg, ev, "failed", **({"item_result": "reopen"} if ev.get("item_id") else {}))   # whatever the job said: he has not read it
+            record(cfg, ev, rec)   # the unread answer stays on this Mac for a while
         except (OSError, ValueError):
             pass
     return False
+
+
+def stop_asked(cfg: Cfg, ev: dict) -> bool:
+    """Asks the worker right before work starts: the last heartbeat may be older than the press. A network miss leaves what the heartbeats said."""
+    if ev.get("lease_id") and not LEASE["lost"]:
+        try:
+            b = call(cfg, "POST", f"/events/{ev['id']}/beat", {"lease_id": ev["lease_id"]}) or {}
+            if b.get("ok") is False:
+                LEASE["lost"] = True
+            elif b.get("stop"):
+                LEASE["stop"] = True
+        except (OSError, ValueError):
+            pass
+    return LEASE["stop"] and not LEASE["lost"]
 
 
 def limit_until(text: str, now: datetime | None = None) -> int:
@@ -661,9 +684,9 @@ def run_turn(cfg: Cfg, ev: dict, sess: dict, argv: list[str], cwd: str, timeout_
     return t, "done"
 
 
-def put_detail(item_id: str, text: str) -> bool:
+def put_detail(item_id: str, text: str, rev: str | None = None) -> bool:
     """The trusted side fills the card: bot-item detail with the answer on stdin (the job itself has no write path to the bot)."""
-    p = subprocess.run([*cfgmod.script_argv("bot-item", "pult.items"), "detail", item_id], input=wall(text)[:3500], text=True, capture_output=True)
+    p = subprocess.run([*cfgmod.script_argv("bot-item", "pult.items"), "detail", item_id, *(["--rev", rev] if rev else [])], input=wall(text)[:3500], text=True, capture_output=True)
     return p.returncode == 0
 
 
@@ -709,10 +732,11 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
     cfg, ev, sess, wf, cwd = ctx.cfg, ctx.ev, ctx.sess, ctx.wf, ctx.cwd
     draft = ctx.workflow == "draft"
     timeout = wf.get("timeout_s", 1500)
+    stop = stop_asked(cfg, ev)
     if LEASE["lost"]:
         print(f"event {ev['id']}: lease lost before the turn started; nothing run", file=sys.stderr)
         return None
-    if LEASE["stop"]:   # pressed while a file was fetched or transcribed
+    if stop:
         prog.clear()
         return stopped(ev)
     sent: list[dict] = []   # results already in the chat
@@ -734,6 +758,7 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
             print(f"event {ev['id']}: the answer did not go out early, it waits for the end of the turn: {e!r}", file=sys.stderr)
             return
         sent.append(res)
+        record(cfg, ev, {"status": "done", "item_result": None, "parts": []})   # he has his answer: when this process dies in the background work, the job is not run again
 
     # only the owner's chat: a card job answers into its card, an extension's run_claude reads the answer itself
     early = answer_now if store_id and not draft else None
@@ -780,7 +805,7 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
     answer = prog.clean(answer) if answer else answer
     if refused:
         answer = "\n".join(refused) + "\n\n" + answer if answer else "\n".join(refused)
-    if draft and ok and answer and ev.get("item_id") and details_head() in (ev.get("text") or "") and put_detail(ev["item_id"], answer):
+    if draft and ok and answer and ev.get("item_id") and details_head() in (ev.get("text") or "") and put_detail(ev["item_id"], answer, ev.get("item_rev")):
         return ActionResult(status="done", item_result=item_result)   # «More»: the text went inside the card, nothing is posted
     return ActionResult(status="done" if ok else "failed", say=answer or tr("run.empty"), item_result=item_result, loud=loud)
 
@@ -803,7 +828,7 @@ def claude_action(ev: dict, ctx: Ctx) -> ActionResult | None:
         return ActionResult(status="done", say=tr("run.silent_voice" if e.silent else "run.no_transcript"), item_result="reopen" if ev.get("item_id") else None, loud=True)
     if card and refused and not saved and not (ev.get("text") or "").partition(QUOTE_OPEN)[0].strip():   # the instruction was in the file: a job without one could only guess
         return ActionResult(status="done", say="\n".join(refused), item_result="reopen", loud=True)
-    if LEASE["stop"]:
+    if saved and stop_asked(cfg, ev):   # pressed while a file was fetched or transcribed
         prog.clear()
         return stopped(ev)
     if ctx.workflow == "chat" and ev.get("action") in (None, "", "ask") and ev.get("priority") == 0:   # typed by the owner, never a card's or a button's text
@@ -910,7 +935,8 @@ def main() -> int:
         return 5 if ACK["rejected"] else rc
     except Exception as e:  # noqa: BLE001  before the handler started: a crash must not strand the event until its lease runs out
         print(f"session-run crashed: {e!r}", file=sys.stderr)
-        if ACK["status"] == "requeue":
+        # Nothing has run yet. When the network was the reason, or the event was to run again anyway, it comes back with the next lease
+        if ACK["status"] == "requeue" or (isinstance(e, OSError) and not isinstance(e, urllib.error.HTTPError) and int(ev.get("attempts") or MAX_ATTEMPTS) < MAX_ATTEMPTS):
             return 2
         try:
             ack_event(cfg, ev, "failed", **({"item_result": "reopen"} if ev.get("item_id") else {}))   # the card leaves «working»

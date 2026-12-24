@@ -84,7 +84,7 @@ def test_a_long_text_becomes_continued_parts_and_loses_nothing():
     assert [p["id"] for p in parts][:3] == ["d", "d.2", "d.3"]
     assert parts[1]["title"] == "Title (part 2)"
     assert all(len(p["body"]) <= bs.ITEM_BODY_LIMIT for p in parts)
-    assert "".join(p["body"] for p in parts).count("paragraph") == 14
+    assert "".join("".join(p["body"] for p in parts).split()) == "".join("".join(paras).split())
 
 
 def test_empty_first_line_still_gets_a_title():
@@ -210,4 +210,34 @@ def test_every_part_of_a_long_note_is_posted_and_fits_one_message(monkeypatch):
     assert len(sent) > 2 and [b["id"] for b in sent] == ["k", *(f"k.{n}" for n in range(2, len(sent) + 1))]
     assert [b.get("parts") for b in sent] == [len(sent)] + [None] * (len(sent) - 1)
     assert "\n".join(b["body"] for b in sent).split() == text.split("\n", 1)[1].split()
-    assert all(bs.u16(b["title"]) + bs.u16(b["body"]) + 2 <= 4000 for b in sent)
+    assert all(bs.u16(b["title"]) <= 300 and bs.u16(b["title"]) + bs.u16(b["body"]) + 2 <= 4000 for b in sent)
+
+
+def test_a_heading_stays_with_its_first_line_and_a_long_first_line_is_not_cut():
+    a, b = bs.item_parts("T\n" + "x" * 3480 + "\n## Section\n- " + "y" * 100, "k", "digest")
+    assert a["body"] == "x" * 3480 and b["body"].startswith("## Section\n- y")
+    (p,) = bs.item_parts("w" * 500, "k", "digest")
+    assert p["title"] + p["body"] == "w" * 500 and len(p["title"]) == 300
+
+
+def test_a_failure_in_the_middle_sends_only_what_is_missing(monkeypatch, capsys):
+    import io
+
+    plain, posted = [], []
+
+    def post(path, body):
+        if path == "/say":
+            plain.append(body)
+        elif len(posted) == 2:
+            raise OSError("down")
+        else:
+            posted.append(body)
+        return {"message_id": 5}
+
+    monkeypatch.setattr(bs, "post", post)
+    monkeypatch.setattr(bs, "RETRY_S", 0)
+    monkeypatch.setattr(bs.cfg, "deny_patterns", lambda: [])
+    monkeypatch.setattr(bs.sys, "stdin", io.StringIO("T\n" + "\n".join(f"line {n} " + "z" * 60 for n in range(170))))
+    assert bs.main(["--key", "k"]) == 0
+    said = "\n".join([*(b["body"] for b in posted), *(b["text"] for b in plain)])
+    assert [said.count(f"line {n} ") for n in range(170)] == [1] * 170

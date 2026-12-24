@@ -82,14 +82,18 @@ export async function upsertItem(db: D1Database, userId: number, inc: Incoming, 
   throw new Error(`item ${inc.id} keeps changing, not written`);
 }
 
+// The last job of a card decides about it: this write holds only while no other one waits or runs, and it takes the verdict off the job's event in the same batch, so it counts once.
+const LAST_JOB = " AND NOT EXISTS (SELECT 1 FROM events e WHERE e.user_id = items.user_id AND e.item_id = items.id AND e.id != ? AND e.status IN ('queued','running'))";
+const settled = (db: D1Database, job: number) => db.prepare('UPDATE events SET settle = NULL WHERE id = ?').bind(job);
+
 /** A state action from a button or a job. Null when nothing changed (double press, closed, not allowed). */
-export async function applyAction(db: D1Database, item: Item, action: string, now: number, by: string, tz?: string, updateKey?: string): Promise<Item | null> {
+export async function applyAction(db: D1Database, item: Item, action: string, now: number, by: string, tz?: string, updateKey?: string, job?: number): Promise<Item | null> {
   const t = transition(item, action, now, by, tz);
   if (!t) return null;
   const res = await db.batch([
-    db.prepare(`UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL WHERE user_id = ? AND id = ? AND state = ? AND gen = ? AND hash = ? AND working IS ?${updateKey ? ONCE : ''}`)
-      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, item.user_id, item.id, item.state, item.gen ?? 0, item.hash, item.working, ...(updateKey ? [updateKey] : [])),
-    logStmt(db, t.log, updateKey),
+    db.prepare(`UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL WHERE user_id = ? AND id = ? AND state = ? AND gen = ? AND hash = ? AND working IS ?${updateKey ? ONCE : ''}${job ? LAST_JOB : ''}`)
+      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, item.user_id, item.id, item.state, item.gen ?? 0, item.hash, item.working, ...(updateKey ? [updateKey] : []), ...(job ? [job] : [])),
+    logStmt(db, t.log, updateKey), ...(job ? [settled(db, job)] : []),
   ]);
   return res[0].meta.changes ? t.item : null;
 }
@@ -209,38 +213,45 @@ export async function markedBy(db: D1Database, item: Item, note: string, updateK
 export const markedOnce = async (db: D1Database, item: Item, updateKey: string): Promise<boolean> =>
   !!(await db.prepare('SELECT 1 AS x FROM item_log WHERE user_id = ? AND item_id = ? AND substr(note, ?) = ? LIMIT 1').bind(item.user_id, item.id, -(updateKey.length + 3), ` [${updateKey}]`).first());
 
-export async function applyUnwork(db: D1Database, item: Item, now: number, by: string): Promise<boolean> {
+export async function applyUnwork(db: D1Database, item: Item, now: number, by: string, job?: number): Promise<boolean> {
   const u = unwork(item, now, by);
   if (!u) return false;
   const res = await db.batch([
-    db.prepare("UPDATE items SET state = 'new', snooze_until = NULL, working = NULL, shown_at = NULL, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = 'snoozed' AND working = ?").bind(item.user_id, item.id, item.working),
-    logStmt(db, u.log),
+    db.prepare(`UPDATE items SET state = 'new', snooze_until = NULL, working = NULL, shown_at = NULL, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = 'snoozed' AND working = ?${job ? LAST_JOB : ''}`).bind(item.user_id, item.id, item.working, ...(job ? [job] : [])),
+    logStmt(db, u.log), ...(job ? [settled(db, job)] : []),
   ]);
   return res[0].meta.changes > 0;
 }
 
-/** A card's job is over: `done` closes the card, `reopen` puts it back on the list. While another job of the card waits or runs nothing changes, the last one decides.
- *  A `done` speaks about the content the job was queued for: when a feed has replaced it since, the card goes back on the list instead. */
-export async function settleJob(db: D1Database, ev: { id: number; user_id: number; item_id: string; item_rev?: string | null }, result: 'done' | 'reopen', now: number, tz: string): Promise<boolean> {
-  const item = await getItem(db, ev.user_id, ev.item_id);
-  if (!item || await db.prepare("SELECT 1 AS x FROM events WHERE user_id = ? AND item_id = ? AND id != ? AND status IN ('queued','running') LIMIT 1").bind(ev.user_id, ev.item_id, ev.id).first()) return false;
-  if (result === 'done' && (!ev.item_rev || ev.item_rev === cardRev(item))) return !!(await applyAction(db, { ...item, actions: [...item.actions, 'done'] }, 'done', now, 'job', tz));
-  return applyUnwork(db, item, now, 'job');
+/** Tells the card what its finished job said (`events.settle`, written with the end of the job), once. `done` closes the card, `reopen` puts it back on the list; while another job of the card waits or runs nothing changes, the last one decides.
+ *  A `done` speaks about the content the job was queued for: when a feed has replaced it since, or nobody knows which content that was, the card goes back on the list instead. True when the card changed. */
+export async function settleJob(db: D1Database, eventId: number, now: number, tz: string): Promise<boolean> {
+  const ev = await db.prepare('SELECT user_id, item_id, item_rev, settle FROM events WHERE id = ? AND settle IS NOT NULL').bind(eventId).first<{ user_id: number; item_id: string; item_rev: string | null; settle: string }>();
+  if (!ev) return false;
+  for (let i = 0; i < 2; i++) {   // again when a feed wrote the card between the read and the write
+    const item = await getItem(db, ev.user_id, ev.item_id);
+    if (item && (ev.settle === 'done' && ev.item_rev === cardRev(item) ? await applyAction(db, { ...item, actions: [...item.actions, 'done'] }, 'done', now, 'job', tz, undefined, eventId) : await applyUnwork(db, item, now, 'job', eventId))) return true;
+  }
+  await settled(db, eventId).run();   // nothing to tell: the card is closed, put off by him, or another job of it goes on
+  return false;
 }
 
-/** Cards still «working» on a job that ended without a word to the card (stopped in the queue, expired, given up after its tries): back on the list. The mark's time is `snooze_until` minus the working hours. */
-export async function releaseCards(db: D1Database, userId: number, now: number): Promise<number> {
-  const job = (is: string) => `EXISTS (SELECT 1 FROM events e WHERE e.user_id = i.user_id AND e.item_id = i.id AND e.created_at >= i.snooze_until - ${WORK_HOURS * 3600e3} AND e.status IN (${is}))`;
-  const { results } = await db.prepare(`SELECT * FROM items i WHERE user_id = ? AND state = 'snoozed' AND working IS NOT NULL AND ${job("'stopped','failed','expired'")} AND NOT ${job("'queued','running','done'")}`).bind(userId).all<Row>();
+/** The safety net, hourly: verdicts whose worker stopped before the card heard them, and cards still «working» on a job that ended without one (stopped in the queue, expired, given up after its tries).
+ *  Such a job was queued with the card's present mark (its time is `snooze_until` minus the working hours) or after it. */
+export async function releaseCards(db: D1Database, userId: number, now: number, tz: string): Promise<number> {
   let n = 0;
-  for (const r of results) if (await applyUnwork(db, rowToItem(r), now, 'job')) n++;
+  const { results: told } = await db.prepare('SELECT id FROM events WHERE user_id = ? AND settle IS NOT NULL ORDER BY id').bind(userId).all<{ id: number }>();
+  for (const e of told) if (await settleJob(db, e.id, now, tz)) n++;
+  const { results } = await db.prepare(`SELECT i.*, (SELECT MAX(e.id) FROM events e WHERE e.user_id = i.user_id AND e.item_id = i.id AND e.created_at >= i.snooze_until - ${WORK_HOURS * 3600e3} AND e.status IN ('stopped','failed','expired')) AS ended
+    FROM items i WHERE user_id = ? AND state = 'snoozed' AND working IS NOT NULL AND ended IS NOT NULL`).bind(userId).all<Row>();
+  for (const r of results) if (await applyUnwork(db, rowToItem(r), now, 'job', Number(r.ended))) n++;
   return n;
 }
 
 /** The expanded section of a card (the "More" button): kept in the payload, outside the content hash, so it never reopens or re-sends the card. */
 export async function setDetail(db: D1Database, item: Item, text: string, now: number, by: string): Promise<boolean> {
   const res = await db.batch([
-    db.prepare(`UPDATE items SET ${setKeys(['detail'])} WHERE user_id = ? AND id = ?`).bind(JSON.stringify(text.slice(0, 1500)), item.user_id, item.id),
+    db.prepare(`UPDATE items SET ${setKeys(['detail'])} WHERE user_id = ? AND id = ? AND hash = ?`).bind(JSON.stringify(text.slice(0, 1500)), item.user_id, item.id, item.hash),
     logStmt(db, { user_id: item.user_id, item_id: item.id, at: now, from_state: item.state, to_state: item.state, by, note: `detail: ${text.slice(0, 80)}` }),
   ]);
   return res[0].meta.changes > 0;
@@ -296,11 +307,12 @@ export async function unfoldStale(db: D1Database, userId: number, n: number, now
   return results.length;
 }
 
-/** A job-owned item that no longer applies (the check is green, the meeting is over): state expired, the renderer removes its message. Null-op when it is not open. */
-export async function applyExpire(db: D1Database, item: Item, now: number, by: string, note = 'no longer applies'): Promise<boolean> {
+/** `forget`: the content is no longer known, so the same content posted again is shown again.
+ * A job-owned item that no longer applies (the check is green, the meeting is over): state expired, the renderer removes its message. Null-op when it is not open. */
+export async function applyExpire(db: D1Database, item: Item, now: number, by: string, note = 'no longer applies', forget = false): Promise<boolean> {
   if (item.state !== 'new' && item.state !== 'shown') return false;
   const res = await db.batch([
-    db.prepare("UPDATE items SET state = 'expired', closed_at = ? WHERE user_id = ? AND id = ? AND state IN ('new','shown')").bind(now, item.user_id, item.id),
+    db.prepare(`UPDATE items SET state = 'expired', closed_at = ?${forget ? ", hash = ''" : ''} WHERE user_id = ? AND id = ? AND state IN ('new','shown')`).bind(now, item.user_id, item.id),
     logStmt(db, { user_id: item.user_id, item_id: item.id, at: now, from_state: item.state, to_state: 'expired', by, note }),
   ]);
   return res[0].meta.changes > 0;

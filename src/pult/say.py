@@ -24,6 +24,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from pult import paths as cfg  # noqa: E402
 from pult.i18n import t
 
 UA = cfg.UA
+TITLE_LIMIT, RETRY_S = 300, 2.0   # the worker's cap for a title, in UTF-16 units
 CTX = cfg.ssl_context()
 LIMIT_TEXT, LIMIT_CAPTION = 4000, 1000   # the worker slices JS strings, so its limits are UTF-16 units, not characters
 ITEM_BODY_LIMIT = int(os.environ.get("PULT_ITEM_BODY_LIMIT") or 3500)   # one part of a living note: with its title it fits one Telegram message (4000), what is over that never reaches the chat
@@ -116,12 +118,22 @@ def say_long(text: str, key: str | None = None, issue: int | None = None, reply_
 
 
 def item_parts(text: str, key: str, kind: str) -> list[dict]:
-    """The item bodies for a text: first line is the title; a text over the limit becomes `key`, `key.2`, ... with a continued title."""
+    """The item bodies for a text: first line is the title; a text over the limit becomes `key`, `key.2`, ... with a continued title. Nothing is lost: what does not fit the title opens the body."""
     first, _, rest = text.strip().partition("\n")
-    title = first.strip()[:300] or t("say.no_title")
-    room = ITEM_BODY_LIMIT - max(0, u16(title) - 300)   # a title of emoji is twice as long for Telegram
-    return [{"id": key if n == 1 else f"{key}.{n}", "kind": kind, "title": title if n == 1 else f"{title[:270]} {t('say.part', n=n)}", "body": body}
-            for n, body in enumerate(split(rest.strip(), room, room), 1)]
+    title, over = split(first.strip(), TITLE_LIMIT, len(first) * 2 + 1) if u16(first.strip()) > TITLE_LIMIT else (first.strip(), "")
+    rest, title, bodies = "\n".join(p for p in (over, rest) if p).strip(), title or t("say.no_title"), []
+    while u16(rest) > ITEM_BODY_LIMIT:
+        body, rest = split(rest, ITEM_BODY_LIMIT, u16(rest))
+        if m := re.search(r"\n(#+ [^\n]*)$", body):   # a section's heading goes with its first line
+            body, rest = body[:m.start()], f"{m[1]}\n{rest}"
+        bodies.append(body)
+
+    def nth(n: int) -> str:
+        more = " " + t("say.part", n=n)
+        return title[:_fit(title, TITLE_LIMIT - u16(more))] + more
+
+    return [{"id": key, "kind": kind, "title": title, "body": body} if n == 1 else {"id": f"{key}.{n}", "kind": kind, "title": nth(n), "body": body, "payload": {"part_of": key}}
+            for n, body in enumerate([*bodies, rest], 1)]
 
 
 def roll_item(key: str, kind: str, data: dict, patterns: list | None = None) -> list[dict]:
@@ -143,9 +155,18 @@ def roll_item(key: str, kind: str, data: dict, patterns: list | None = None) -> 
 
 
 def put_items(parts: list[dict]) -> int:
-    """Posts every part; returns the first message id. The first part says how many there are, so the worker closes what a longer version left behind."""
-    ids = [post("/items", {**body, "parts": len(parts)} if n == 0 else body).get("message_id") or 0 for n, body in enumerate(parts)]
-    return next((i for i in ids if i), 0)
+    """Posts every part and takes it off `parts`, so after a failure the caller knows what is left. Returns the first message id. The first part says how many there are: the worker closes what a longer version left behind."""
+    total, first = len(parts), 0
+    while parts:
+        body = {**parts[0], "parts": total} if "part_of" not in (parts[0].get("payload") or {}) else parts[0]
+        try:
+            r = post("/items", body)
+        except OSError:   # once more: the same content posted twice is one item
+            time.sleep(RETRY_S)
+            r = post("/items", body)
+        first = first or r.get("message_id") or 0
+        parts.pop(0)
+    return first
 
 
 def strip_denied_lines(text: str, patterns: list) -> str:
@@ -196,11 +217,14 @@ def main(argv: list[str] | None = None) -> int:
     if use_item_path(a):
         if a.replace:
             print("bot-say: --replace ignored, the worker decides what to re-send", file=sys.stderr)
+        parts = item_parts(text, a.key, a.kind)
         try:
-            print(put_items(item_parts(text, a.key, a.kind)))
+            print(put_items(parts))
             return 0
         except Exception as e:  # noqa: BLE001 - never lose the text: fall through to the plain path
             print(f"bot-say: item path failed ({str(e)[:120]}), sending the old way", file=sys.stderr)
+            if parts[0]["id"] != a.key:   # only what he does not have yet
+                a.key, text = parts[0]["id"], "\n\n".join(f"{p['title']}\n{p['body']}" for p in parts)
     out = say_long(text, a.key, a.issue, a.reply_to, topic=a.topic, thread=a.thread, photo=a.photo,
                    keyboard=a.keyboard, doc=a.doc, silent=a.silent, replace=a.replace)
     print(out[0].get("message_id", 0))

@@ -227,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
         configure(sub.add_parser(name))
     dt = sub.add_parser("detail", help="fill the expanded section of a card from stdin (a «More» job)")
     dt.add_argument("id")
+    dt.add_argument("--rev", help="the revision of the card the text was written for (an event's item_rev): refused when the card shows something else by now")
     lg = sub.add_parser("log", help="every press, comment and detail of an item")
     lg.add_argument("id")
     gt = sub.add_parser("get", help="one item as JSON")
@@ -290,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
         print(n)
         return 0
     if a.cmd == "detail":
-        r = request("POST", f"/items/{q(a.id, safe='')}/detail", {"text": sys.stdin.read().strip()})
+        r = request("POST", f"/items/{q(a.id, safe='')}/detail", {"text": sys.stdin.read().strip(), **({"rev": a.rev} if a.rev else {})})
         print(f"{r['id']}: detail {'set' if r['changed'] else 'unchanged'}")  # type: ignore[call-overload]
         return 0
     if a.cmd == "log":

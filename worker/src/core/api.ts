@@ -1,6 +1,7 @@
 // /items for the runner's jobs (RUN_KEY = owner). Jobs write items, never chat text.
 import { ACTIONS, KINDS, URGENCIES, type CustomAction, type Incoming, type Kind, type Urgency } from './contract.ts';
 import type { Env } from './env.ts';
+import { cardRev } from './grammar.ts';
 import { reconcile } from './reconcile.ts';
 import { dropParts, supersede } from './streams.ts';
 import { digestLinks } from './digest.ts';
@@ -95,7 +96,8 @@ export async function itemsRoute(req: Request, u: URL, env: Env, tg: Tg, tz: str
     if (!item) return json({ error: 'no such item' }, 404);
     if (req.method === 'GET' && mg[2] === 'log') return json({ id, state: item.state, log: await itemLog(env.DB, owner, id) });
     if (req.method === 'POST' && mg[2] === 'detail') {
-      const text = ((await req.json().catch(() => ({}))) as { text?: string }).text;
+      const { text, rev } = (await req.json().catch(() => ({}))) as { text?: string; rev?: string };
+      if (rev && rev !== cardRev(item)) return json({ error: 'the card has other content now' }, 409);   // the details of what it showed before
       if (typeof text !== 'string' || !text.trim()) return json({ error: 'text' }, 400);
       const ok = await setDetail(env.DB, item, text.trim(), now, 'job');
       if (ok) await reconcile(env.DB, tg, owner, now, tz, sleep);

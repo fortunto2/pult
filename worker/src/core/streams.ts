@@ -26,15 +26,13 @@ export async function supersede(db: D1Database, userId: number, id: string, now:
   return closed;
 }
 
-/** The note `id` has `parts` parts now: the ones an earlier, longer version left behind are closed. Their hash goes too, so the same text coming back later is shown again. */
+/** The note `id` has `parts` parts now: the ones an earlier, longer version left behind are closed. Only items that say they are a part of it (`payload.part_of`): `n.2` may be a note of its own. */
 export async function dropParts(db: D1Database, userId: number, id: string, parts: number, now: number): Promise<number> {
-  const { results } = await db.prepare("SELECT id FROM items WHERE user_id = ? AND state IN ('new','shown') AND kind IN ('inbox','digest') AND id LIKE ? ESCAPE '\\'").bind(userId, `${id.replace(/[%_\\]/g, '\\$&')}.%`).all<{ id: string }>();
+  const { results } = await db.prepare("SELECT id FROM items WHERE user_id = ? AND state IN ('new','shown') AND kind IN ('inbox','digest') AND json_extract(payload, '$.part_of') = ?").bind(userId, id).all<{ id: string }>();
   let n = 0;
   for (const r of results) {
-    const part = /^\.(\d+)$/.exec(r.id.slice(id.length))?.[1], item = part && Number(part) > parts ? await getItem(db, userId, r.id) : null;
-    if (!item || !(await applyExpire(db, item, now, 'job', `the note has ${parts} part(s) now`))) continue;
-    await db.prepare("UPDATE items SET hash = '' WHERE user_id = ? AND id = ? AND state = 'expired'").bind(userId, r.id).run();
-    n++;
+    const item = Number(r.id.slice(id.length + 1)) > parts ? await getItem(db, userId, r.id) : null;
+    if (item && await applyExpire(db, item, now, 'job', `the note has ${parts} part(s) now`, true)) n++;
   }
   return n;
 }

@@ -1,12 +1,16 @@
 // The event queue (D1 `events`): enqueue, lease by priority and slot, heartbeat, ack, stop. One runner pulls over HTTPS.
 // Priorities: 0 your text, 1 your buttons, 2 scheduled jobs, 3 other people's events (written by an extension). The interactive slot takes 0, 1 and 3 in that order;
 // the background slot takes only 2, and only while no P0 waits. An extension adds its own slots and narrows the core ones through `QueueHooks` (extension.ts).
+import { cardRev } from './grammar.ts';
+import { getItem } from './store.ts';
 export interface QEvent {
   id: number; user_id: number; role?: string; item_id: string; action: string; priority: number; session_id: string | null;
   text: string | null; files: { file_id: string; kind: string; size?: number; name?: string; mime?: string }[]; reply_to: number | null; stop_requested: number;
   lease_id?: string | null; status: string; attempts: number; created_at: number; update_key?: string | null;
-  /** The revision (grammar.ts cardRev) of the card the job was queued for: its result counts only for that content. Null on a job without a card and on one queued by an extension or before this column. */
+  /** The revision (grammar.ts cardRev) of the card the job was queued for: its result counts only for that content. Null on a job without a card and on one queued before this column. */
   item_rev?: string | null;
+  /** What the finished job says about its card and the card has not been told yet (store.ts settleJob). */
+  settle?: 'done' | 'reopen' | null;
 }
 export const LEASE_MS = 90_000, EXPIRE_MS = 24 * 3600e3, MAX_ATTEMPTS = 3;
 export type Slot = 'interactive' | 'background' | 'live';
@@ -55,6 +59,7 @@ export const setEventColumns = (c: Record<string, string | number | null>) => { 
 
 /** `update_key` names the Telegram update the job comes from. Telegram delivers an update again when our answer was lost: the second insert is ignored and the id of the first event comes back. */
 export async function enqueue(db: D1Database, e: { user_id: number; session_id: string | null; text: string; files?: QEvent['files']; priority: number; reply_to?: number | null; item_id?: string; action?: string; extra?: Record<string, string | number | null>; update_key?: string; item_rev?: string }, now: number): Promise<number> {
+  if (e.item_id && !e.item_rev) { const card = await getItem(db, e.user_id, e.item_id); if (card) e = { ...e, item_rev: cardRev(card) }; }   // the caller did not say which content the job is about: the current one
   const x = { ...extraColumns, ...(e.extra ?? {}), ...(e.update_key ? { update_key: e.update_key } : {}), ...(e.item_rev ? { item_rev: e.item_rev } : {}) };   // `extra` is per call (say role 'member'); the extensions' eventColumns are the default every insert needs
   const cols = ['user_id', 'item_id', 'action', 'created_at', 'priority', 'session_id', 'text', 'files', 'reply_to', ...Object.keys(x)];
   const vals = [e.user_id, e.item_id ?? '', e.action ?? 'ask', now, e.priority, e.session_id, e.text, e.files?.length ? JSON.stringify(e.files) : null, e.reply_to ?? null, ...Object.values(x)];
@@ -66,9 +71,10 @@ export async function enqueue(db: D1Database, e: { user_id: number; session_id: 
 /** Housekeeping on every pull: a dead lease goes back to the queue (3 tries, then failed; one the owner stopped stays stopped), a day-old queued event expires (an extension may keep some kinds longer). */
 export async function recover(db: D1Database, now: number) {
   for (const h of hooks) await h.beforeRecover?.(db, now);
-  await db.prepare("UPDATE events SET status = 'stopped', acked_at = ?, leased_until = NULL WHERE status = 'running' AND leased_until < ? AND stop_requested = 1").bind(now, now).run();
-  await db.prepare("UPDATE events SET status = 'failed', acked_at = ? WHERE status = 'running' AND leased_until < ? AND attempts >= ?").bind(now, now, MAX_ATTEMPTS).run();
-  await db.prepare("UPDATE events SET status = 'queued', leased_until = NULL, lease_id = NULL WHERE status = 'running' AND leased_until < ?").bind(now).run();
+  // one write: a Stop pressed meanwhile is either seen here or finds the event queued again and stops it there
+  await db.prepare(`UPDATE events SET status = CASE WHEN stop_requested = 1 THEN 'stopped' WHEN attempts >= ${MAX_ATTEMPTS} THEN 'failed' ELSE 'queued' END,
+    acked_at = CASE WHEN stop_requested = 1 OR attempts >= ${MAX_ATTEMPTS} THEN ? END, lease_id = CASE WHEN stop_requested = 1 OR attempts >= ${MAX_ATTEMPTS} THEN lease_id END, leased_until = NULL
+    WHERE status = 'running' AND leased_until < ?`).bind(now, now).run();
   const longer = hooks.flatMap(h => h.expiry ?? []);
   await db.prepare(`UPDATE events SET status = 'expired', acked_at = ? WHERE status = 'queued' AND created_at < ?${longer.map(r => ` AND NOT (${r.where})`).join('')}`).bind(now, now - EXPIRE_MS).run();
   for (const r of longer) await db.prepare(`UPDATE events SET status = 'expired', acked_at = ? WHERE status = 'queued' AND (${r.where}) AND created_at < ?`).bind(now, now - r.ms).run();
@@ -115,11 +121,11 @@ export async function beat(db: D1Database, id: number, lease: string | undefined
   const e = await db.prepare('SELECT stop_requested FROM events WHERE id = ?').bind(id).first<{ stop_requested: number }>();
   return { ok: true, stop: !!e?.stop_requested };
 }
-export async function finish(db: D1Database, id: number, lease: string | undefined, status: 'done' | 'failed' | 'stopped' | 'requeue', now: number): Promise<boolean> {
+export async function finish(db: D1Database, id: number, lease: string | undefined, status: 'done' | 'failed' | 'stopped' | 'requeue', now: number, settle: QEvent['settle'] = null): Promise<boolean> {
   if (!lease) return false;
   // requeue: the usage limit hit mid-turn; the event goes back to the queue and the try does not count
-  if (status === 'requeue') return (await db.prepare("UPDATE events SET status = 'queued', leased_until = NULL, attempts = MAX(attempts - 1, 0), lease_id = NULL WHERE id = ? AND status = 'running' AND lease_id = ?").bind(id, lease).run()).meta.changes > 0;
-  return (await db.prepare("UPDATE events SET status = ?, acked_at = ?, leased_until = NULL WHERE id = ? AND status = 'running' AND lease_id = ?").bind(status, now, id, lease).run()).meta.changes > 0;
+  if (status === 'requeue') return (await db.prepare("UPDATE events SET status = CASE WHEN stop_requested = 1 THEN 'stopped' ELSE 'queued' END, leased_until = NULL, attempts = MAX(attempts - 1, 0), lease_id = NULL WHERE id = ? AND status = 'running' AND lease_id = ?").bind(id, lease).run()).meta.changes > 0;
+  return (await db.prepare("UPDATE events SET status = ?, acked_at = ?, leased_until = NULL, settle = ? WHERE id = ? AND status = 'running' AND lease_id = ?").bind(status, now, settle, id, lease).run()).meta.changes > 0;
 }
 export const getEvent = async (db: D1Database, id: number) => { const r = await db.prepare('SELECT * FROM events WHERE id = ?').bind(id).first<Record<string, unknown>>(); return r ? row(r) : null; };
 /** The event an update has already become, whatever its state. */
