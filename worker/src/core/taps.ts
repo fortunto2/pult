@@ -6,8 +6,9 @@ import { EFFORT_MS, pastDeadline, UNDO_MS, settle, undone } from './fsm.ts';
 import { firstFreeDay } from './protected.ts';
 import { keyboard } from './render.ts';
 import { metaOf } from './roll.ts';
-import { applySettle, getItem, lastLog, setUi } from './store.ts';
+import { applySettle, bornAt, getItem, lastLog, setUi } from './store.ts';
 import { S, t } from './strings.ts';
+import { parts } from './tz.ts';
 import { cards } from './cardconfig.ts';
 import type { Tg } from './tg.ts';
 
@@ -76,7 +77,7 @@ export async function grammarTap(e: TapEnv, item: Item, action: string): Promise
   const on = datedSnooze(action, now, tz), code = on?.code ?? action;
   if (SNOOZE_CODES.includes(code)) {
     const menu = code[0] === 'd' ? 'pick' : true;
-    if (!on && (code === 'sf' || menu === 'pick')) return menuTo(menu, S.tap_outdated);   // drawn before the button carried its day: which one it showed is unknown, so the menu opens again with today's
+    if (await dayMoved(db, item, code, on, now, tz)) return menuTo(menu, S.tap_outdated);   // the menu opens again with today's days
     const at = on ? on.at : snoozeAt(code, now, tz);
     if (at === null) return on ? menuTo(menu, S.tap_time_passed) : { toast: S.tap_time_passed, changed: false };
     const hard = pastDeadline(item, at, tz);   // refused, one line naming it
@@ -85,6 +86,16 @@ export async function grammarTap(e: TapEnv, item: Item, action: string): Promise
     return st && await applySettle(db, item, st, ui()) ? { toast: S.tap_snoozed, changed: true } : lost();
   }
   return null;
+}
+
+/** Whether a snooze button may have meant another day when it was drawn. «Tomorrow» and «This evening» hold only on the day they were drawn: read the next day, the label and the date in the button disagree.
+ *  A button from before the date was in it: a day of the picker is refused always; a word is accepted when it has meant the same instant ever since the card exists, so whenever it was drawn. */
+async function dayMoved(db: D1Database, item: Item, code: string, on: { at: number | null } | null, now: number, tz: string): Promise<boolean> {
+  const word = code === 'st' || code === 'sv';
+  if (on) return word && on.at !== null && on.at !== snoozeAt(code, now, tz);
+  if (!word && code !== 'sm') return true;
+  const born = await bornAt(db, item);
+  return born === null || (code === 'sv' ? parts(born, tz).date !== parts(now, tz).date : snoozeAt(code, born, tz) !== snoozeAt(code, now, tz));
 }
 
 export const mutable = (item: Item) => !(cards.unmutable?.test(item.id)) && !['incident', 'meeting'].includes(item.kind) && !(cards.unmutable?.test(String((item.payload as { group?: string } | null)?.group ?? '')));

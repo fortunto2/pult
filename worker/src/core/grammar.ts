@@ -41,15 +41,15 @@ export function snoozeAt(code: string, now: number, tz: string, free?: string | 
   return n ? localToInstant(addDays(today.date, Number(n[1])), '09:00', tz) : null;
 }
 
-// A button that names a calendar day carries it (`d1_20261120`): the code alone means another day after midnight, or after the protected days change.
-const DATED = /^(d[1-7]|sf|sm)_(\d{4})(\d{2})(\d{2})$/;
+// A snooze button carries the day it was drawn for (`d1_20261120`): the code alone means another day after midnight, or after the protected days change.
+const DATED = /^(d[1-7]|s[fmtv])_(\d{4})(\d{2})(\d{2})$/;
 const dated = (code: string, at: number, tz: string) => `${code}_${parts(at, tz).date.replaceAll('-', '')}`;
 /** The snooze code and the wake-up time of a dated button; `at` is null when that morning has passed (or is no day the menu offers). Null when the action is not a dated one. */
 export function datedSnooze(action: string, now: number, tz: string): { code: string; at: number | null } | null {
   const m = DATED.exec(action);
   if (!m) return null;
   const date = `${m[2]}-${m[3]}-${m[4]}`, day = Date.parse(`${date}T12:00:00Z`);
-  const at = day > now - 2 * 86400e3 && day < now + 33 * 86400e3 ? localToInstant(date, m[1] === 'sf' ? '08:00' : '09:00', tz) : null;
+  const at = day > now - 2 * 86400e3 && day < now + 33 * 86400e3 ? localToInstant(date, ({ sv: '19:00', st: '08:00', sf: '08:00' } as Record<string, string>)[m[1]] ?? '09:00', tz) : null;
   return { code: m[1], at: at !== null && at > now ? at : null };
 }
 
@@ -75,9 +75,9 @@ export function decisionRows(item: Item, menu: Menu, extras: GButton[], ctx: Gra
     return [days.slice(0, 3), days.slice(3, 6), [days[6], t(S.back, 'pl')]];
   }
   if (menu === true) {   // "Later" opened
-    const eve = snoozeAt('sv', now, tz) !== null ? [t(S.snooze_evening, 'sv')] : [];
-    const free = snoozeAt('sf', now, tz, ctx.free), second = free !== null ? t(dayLabel(free, tz), dated('sf', free, tz)) : t(S.snooze_tomorrow, 'st');   // a protected day offers the first free day first
-    return [[...eve, second, t(S.snooze_monday, dated('sm', snoozeAt('sm', now, tz)!, tz))].slice(0, 3), [t(S.snooze_pick, 'pk'), t(S.back, 'snooze_back')]];
+    const on = (label: string, code: string) => { const at = snoozeAt(code, now, tz, ctx.free); return at === null ? [] : [t(label || dayLabel(at, tz), dated(code, at, tz))]; };
+    const free = on('', 'sf'), second = free.length ? free : on(S.snooze_tomorrow, 'st');   // a protected day offers the first free day first
+    return [[...on(S.snooze_evening, 'sv'), ...second, ...on(S.snooze_monday, 'sm')].slice(0, 3), [t(S.snooze_pick, 'pk'), t(S.back, 'snooze_back')]];
   }
   const answers = metaOf(item).answers;
   const hot = item.urgency === 'now' ? 'danger' : item.urgency === 'today' ? 'primary' : 'success';

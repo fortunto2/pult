@@ -206,6 +206,11 @@ export async function neverChanged(db: D1Database, item: Item): Promise<boolean>
   return r?.born === 1 && r.changed === 0;
 }
 
+/** When the card was first inserted, by its log: no button of it is older, also after a reopen, which restarts `first_seen`. Null when the log does not say. */
+export async function bornAt(db: D1Database, item: Item): Promise<number | null> {
+  return (await db.prepare("SELECT MIN(at) AS at FROM item_log WHERE user_id = ? AND item_id = ? AND note = 'insert'").bind(item.user_id, item.id).first<{ at: number | null }>())?.at ?? null;
+}
+
 /** Cards waiting behind the "More (K)" button. */
 export async function heldCount(db: D1Database, userId: number): Promise<number> {
   const r = await db.prepare("SELECT COUNT(*) AS n FROM items WHERE user_id = ? AND held = 1 AND state IN ('new','shown')").bind(userId).first<{ n: number }>();

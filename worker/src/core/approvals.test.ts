@@ -291,3 +291,46 @@ test('formats before dates: a bare day code is refused and the menu opens with d
     assert.equal((await r.get(`gmail:${a}`)).snooze_until, until, a);
   }
 });
+
+const SUNDAY = Date.UTC(2026, 10, 22, 23, 59);
+test('formats before dates, across midnight: sm, st and sv drawn on another day are refused and the menu opens with days that work', async () => {
+  const r = await setup();
+  for (const a of ['sm', 'st', 'sv']) {
+    await r.post({ ...mailCard, id: `gmail:${a}` }, SUNDAY);
+    const { short } = await r.get(`gmail:${a}`);
+    assert.match(String(await r.press(`v1:${short}:${a}`, SUNDAY + 2 * MIN)), /out of date/, a);
+    assert.equal((await r.get(`gmail:${a}`)).state, 'shown', a);
+    assert.match(r.button('Mon'), /:sm_20261130$/);
+    assert.match(r.button('Tomorrow'), /:st_20261124$/);
+    assert.match(r.button('This evening'), /:sv_20261123$/);
+  }
+  assert.equal(await r.press(r.button('Tomorrow'), SUNDAY + 3 * MIN), 'snoozed');
+  assert.equal((await r.get('gmail:sv')).snooze_until, Date.UTC(2026, 10, 24, 8, 0));
+});
+
+test('an old sm on a card of the same week still means the same Monday; a reopened card counts from its first life', async () => {
+  const r = await setup(), FRI = T0 + 24 * 60 * MIN, MON = Date.UTC(2026, 10, 23, 0, 1);
+  await r.post(mailCard);
+  const { short } = await r.get('gmail:1');
+  assert.equal(await r.press(`v1:${short}:sm`, FRI), 'snoozed');
+  assert.equal((await r.get('gmail:1')).snooze_until, Date.UTC(2026, 10, 23, 9, 0));
+  await r.post({ ...mailCard, id: 'gmail:2' });
+  await r.press(`v1:${(await r.get('gmail:2')).short}:done`);
+  await r.post({ ...mailCard, id: 'gmail:2', body: 'They asked again.' }, MON);
+  assert.match(String(await r.press(`v1:${(await r.get('gmail:2')).short}:sm`, MON + MIN)), /out of date/);
+  assert.equal((await r.get('gmail:2')).state, 'shown');
+});
+
+test('«Tomorrow» and «This evening» hold only on the day they were drawn', async () => {
+  const r = await setup(), noon = Date.UTC(2026, 10, 19, 12, 0);
+  await r.post(mailCard);
+  const { short } = await r.get('gmail:1');
+  await r.press(`v1:${short}:pl`, noon);
+  const evening = r.button('This evening');
+  assert.match(String(await r.press(r.button('Tomorrow'), LATE + 2 * MIN)), /out of date/);
+  assert.equal(await r.press(evening, LATE + 2 * MIN), 'that time has passed');
+  assert.equal((await r.get('gmail:1')).state, 'shown');
+  await r.press(`v1:${short}:pl`, noon);
+  assert.equal(await r.press(r.button('This evening'), noon + MIN), 'snoozed');
+  assert.equal((await r.get('gmail:1')).snooze_until, Date.UTC(2026, 10, 19, 19, 0));
+});
