@@ -264,10 +264,12 @@ export async function setUrgency(db: D1Database, item: Item, urgency: string, no
 
 
 // --- the button grammar: direct transitions, payload flags for the collapsed line ---
-/** Null when the card moved on: another state, or not the question `item` was read with (its revision). The UPDATE itself is conditional on the exact content that was compared. */
+const draftIn = (payload: unknown) => JSON.stringify((payload as { draft?: unknown } | null)?.draft ?? null);
+/** Null when the card moved on: another state, or not the question (its revision) and draft `item` was read with. The UPDATE itself is conditional on the exact content that was compared. */
 export async function applySettle(db: D1Database, item: Item, t: { item: Item; log: LogRow }, ui: Record<string, unknown> = {}): Promise<Item | null> {
   const cur = await db.prepare('SELECT hash, payload FROM items WHERE user_id = ? AND id = ?').bind(item.user_id, item.id).first<{ hash: string; payload: string | null }>();
-  if (!cur || cardRev({ ...item, hash: cur.hash, payload: cur.payload ? JSON.parse(cur.payload) : null }) !== cardRev(item)) return null;
+  if (!cur || cardRev({ ...item, hash: cur.hash, payload: cur.payload ? JSON.parse(cur.payload) : null }) !== cardRev(item)
+    || draftIn(cur.payload ? JSON.parse(cur.payload) : null) !== draftIn(item.payload)) return null;
   const payload = { ...((cur.payload ? JSON.parse(cur.payload) : {}) as Record<string, unknown>), ...ui };
   const res = await db.batch([
     db.prepare('UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL, payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = ? AND hash = ? AND payload IS ?')

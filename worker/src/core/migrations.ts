@@ -29,6 +29,8 @@ export const CORE_MIGRATIONS: Migration[] = [
     'INSERT OR IGNORE INTO item_msgs (user_id, tg_message_id, item_id) SELECT user_id, tg_message_id, id FROM items WHERE tg_message_id IS NOT NULL',
     "INSERT OR IGNORE INTO item_msgs (user_id, tg_message_id, item_id) SELECT user_id, CAST(substr(note, 9) AS INTEGER), item_id FROM item_log WHERE by = 'bot' AND note GLOB 'message [0-9]*' ORDER BY n DESC",
   ] },
+  // The task of the mail that was approved: the card may carry another draft by the time the runner reports. NULL on a row from before this column.
+  { id: 'core:0005_send_task', addColumns: [{ table: 'draft_sends', column: 'task', ddl: 'TEXT' }] },
   // Later core changes are appended here as `core:NNNN_name`, additive only, and never edit an entry that has shipped.
 ];
 

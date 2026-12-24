@@ -1,5 +1,5 @@
 // Owner-key (RUN_KEY) routes of send-on-confirm; the runner's send script and item CLI are the only callers.
-import { attachDraft, attachReply, claimSend, DEFAULT_SENDS_PER_DAY, draftOf, finishSend, getSend, listSends, parseDraft, parseReply, sendsToday } from './drafts.ts';
+import { attachDraft, attachReply, claimSend, DEFAULT_SENDS_PER_DAY, draftOf, finishSend, getSend, listSends, parseDraft, parseReply, relation, sendsToday } from './drafts.ts';
 import type { Env } from './env.ts';
 import { reconcile } from './reconcile.ts';
 import { applyUnwork, getItem } from './store.ts';
@@ -43,7 +43,7 @@ export async function draftRoute(req: Request, u: URL, env: Env, tg: Tg, tz: str
   if (!row) return json({ error: 'no such send' }, 404);
   if (!m[2] && req.method === 'GET') {
     const item = await getItem(env.DB, row.user_id, row.item_id);
-    return json({ ...row, cap: sendCap(env), used_today: await sendsToday(env.DB, now, tz), task: item ? draftOf(item)?.task ?? null : null });
+    return json({ ...row, cap: sendCap(env), used_today: await sendsToday(env.DB, now, tz), task: row.task ? JSON.parse(row.task) : item && relation(row, draftOf(item)) === 'same' ? draftOf(item)!.task ?? null : null });   // the task that was approved with this mail, not the card's current one
   }
   if (m[2] === 'claim' && req.method === 'POST') return json(await claimSend(env.DB, id, Number(((await req.json().catch(() => ({}))) as { event_id?: number }).event_id) || null, now));
   if (m[2] === 'done' && req.method === 'POST') {

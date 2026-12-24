@@ -6,6 +6,7 @@ import { handleCallback } from './callbacks.ts';
 import { resetCards } from './cardconfig.ts';
 import { draftRoute } from './drafts-api.ts';
 import type { Env } from './env.ts';
+import { CORE_MIGRATIONS, migrate } from './migrations.ts';
 import type { ItemEvent } from './replies.ts';
 import { getItem, itemLog } from './store.ts';
 import { fakeTg, makeDb, noSleep, type Call } from './testkit.ts';
@@ -170,4 +171,61 @@ test('the same draft confirmed from another card is one send, and its result clo
   assert.equal(queued(r), old);
   await done(r, old, { state: 'sent' });
   assert.deepEqual([(await r.get('gmail:old')).state, (await r.get('gmail:1')).state], ['shown', 'done']);
+});
+
+test('a send that ends after the card got another draft leaves that draft open, says the first one went out, and keeps its own task', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail({ task: { ref: 'dates#1', ball: 'ann' } }));
+  await confirm(r);
+  const a = queued(r);
+  await attach(r, 'gmail:1', mail({ id: 'r-2', to: 'Bob <bob@example.com>', hash: 'b'.repeat(64), task: { ref: 'other', ball: 'bob' } }), T0 + MIN);
+  await r.press(r.button('✉️ Send'), T0 + 2 * MIN);
+  assert.deepEqual((await route(r, 'GET', `/owner/draft-send/${a}`)).body.task, { ref: 'dates#1', ball: 'ann' });
+  await done(r, a, { state: 'sent' }, T0 + 3 * MIN);
+  const it = await r.get('gmail:1');
+  assert.equal(it.state, 'shown');
+  assert.equal((it.payload as any).draft_state.s, 'ready', 'the open question about the second mail is asked again');
+  assert.match(lastText(r), /bob@example\.com[^]*already sent at 09:03 to Ann/);
+  assert.equal(await confirm(r, T0 + 4 * MIN), 'sending');
+  await done(r, queued(r), { state: 'sent' }, T0 + 5 * MIN);
+  assert.equal((await r.get('gmail:1')).state, 'done');
+});
+
+test('a draft attached between the read and the write of a finished send is not closed with it', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail());
+  await confirm(r);
+  const batch = r.db.batch.bind(r.db);
+  r.db.batch = (async (l: never[]) => { r.db.batch = batch as never; await attach(r, 'gmail:1', mail({ id: 'r-2', hash: 'b'.repeat(64) }), T0 + 2 * MIN); return batch(l); }) as never;
+  await done(r, queued(r), { state: 'sent' });
+  assert.deepEqual([(await r.get('gmail:1')).state, ((await r.get('gmail:1')).payload as any).draft.id], ['shown', 'r-2']);
+});
+
+test('a refusal still reaches a card whose draft the runner has just refreshed, and never one that moved on to another mail', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail());
+  await confirm(r);
+  await attach(r, 'gmail:1', mail({ body: 'Monday works.', hash: 'c'.repeat(64) }), T0 + 2 * MIN);   // how the runner reports a draft that changed after the confirm
+  await done(r, queued(r), { state: 'refused', reason: 'the draft changed' });
+  assert.match(lastText(r), /Monday works[^]*Refused: the draft changed/);
+  await confirm(r, T0 + 3 * MIN);
+  await attach(r, 'gmail:1', mail({ id: 'r-2', hash: 'b'.repeat(64) }), T0 + 4 * MIN);
+  await done(r, queued(r), { state: 'failed', reason: 'no network' }, T0 + 5 * MIN);
+  assert.equal(((await r.get('gmail:1')).payload as any).draft_state.s, 'ready');
+});
+
+test('core:0005 on a database with sends: rows and ids stay, and one queued before it still closes its own card, with the task from the card', async () => {
+  const r = await setup();
+  await r.db.exec('ALTER TABLE draft_sends DROP COLUMN task');
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail({ task: { ref: 'dates', ball: 'ann' } }));
+  const id = Number((await r.db.prepare("INSERT INTO draft_sends (user_id, item_id, account, draft_id, hash, to_addr, state, created_at, updated_at) VALUES (?, 'gmail:1', 'work', 'r-1', ?, 'Ann', 'sending', 1, 1)").bind(OWNER, 'a'.repeat(64)).run()).meta.last_row_id);
+  await r.db.exec("CREATE TABLE _migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL); INSERT INTO _migrations SELECT 'core:0001_init', 1 UNION SELECT 'core:0002_cards', 1 UNION SELECT 'core:0003_lease_columns', 1 UNION SELECT 'core:0004_item_msgs', 1");
+  assert.deepEqual(await migrate(r.db, CORE_MIGRATIONS), ['core:0005_send_task']);
+  assert.deepEqual((await route(r, 'GET', `/owner/draft-send/${id}`)).body.task, { ref: 'dates', ball: 'ann' });
+  await done(r, id, { state: 'sent' });
+  assert.equal((await r.get('gmail:1')).state, 'done');
 });

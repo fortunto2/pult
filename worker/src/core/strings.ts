@@ -23,6 +23,7 @@ export const DEFAULTS = {
   continues_one: '… the mail continues in the next message', continues_many: '… the mail continues in the next {n} messages',
   sending_status: 'Sending…', send_failed: 'Not sent', send_refused: 'Refused',
   send_confirm_q: 'Really send to {to}?', send_already_sending: 'already sending', send_already_sent: 'already sent', send_confirm_expired: 'confirmation expired, press Send again',
+  sent_other: 'an earlier draft of this card was already sent at {time} to {to}',
   send_too_long: 'the draft does not fit in one message, so it cannot be sent from here: send it from your mail app', card_text_hidden: '(card text hidden to show the whole draft)',
   send_card_changed: 'the card changed, look at the new draft', send_cap_note: 'limit of {cap} sends a day', send_cap_toast: 'limit of {cap} sends a day reached',
   sending_toast: 'sending', send_stale_queued: 'the runner did not take the job in 30 minutes, nothing was sent', send_stale_sending: 'the send was not confirmed, check the sent folder before retrying',
