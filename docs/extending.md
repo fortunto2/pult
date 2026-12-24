@@ -75,7 +75,7 @@ export default createApp<MyEnv>({ extensions: [crm] });     // Env of the whole 
 | `outsiders` | `(ctx, update) => Promise<boolean>` | every update that is not the owner's private chat: a member's message or **callback press**, a group message, the owner writing in a group. The family seam; sees the raw update, answers through `ctx.api` |
 | `help` | string | a line appended to `/help` |
 
-The context of every hook: `env` (core plus yours), `db` (D1), `tg` (the core's Telegram interface: send, edit, delete, draft), `api` (grammY `Api` for anything else), `owner`, `tz`, `now`. The library exports the helpers extensions usually need from `pult-worker`: `enqueue`, `getSetting`/`putSetting`, `listItems`, `applyAction`, `reconcile`, `resolveSession`, `callbackData`, `mdToTg`, `validateInitData`.
+The context of every hook: `env` (core plus yours), `db` (D1), `tg` (the core's Telegram interface: send, edit, delete, draft), `api` (grammY `Api` for anything else), `owner`, `tz`, `now`. The library exports the helpers extensions usually need from `pult-worker`: `enqueue`, `getSetting`/`putSetting`, `listItems`, `applyAction`, `reconcile`, `resolveSession`, `callbackData`, `mdToTg`, `validateInitData`. `callbackData(short, action)` is for actions with a name (`done`, `snooze_tomorrow`); leave a card's answers (`a0`..`a2`) and custom buttons (`c1`..`c3`) to the core's own keyboard, which puts the card's revision into them.
 
 `routes[].auth` also takes `'tma_user'`: a valid Mini App initData of **any** Telegram user (a family member's app); the handler gets `ctx.user.id` and decides what that user may see. `'tma'` stays owner-only and also sets `ctx.user`.
 

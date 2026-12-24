@@ -35,7 +35,7 @@ const DAY = 86400e3;
 export const BATCH_QUIET_MS = 10 * 60e3;   // a loud decision within 10 min of the last ring is sent silent
 const BUMP_DEBOUNCE_MS = 2 * 60e3;
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-/** `rev` (grammar.ts cardRev): required on a positional button, an answer or a custom one; without it such a press is refused as out of date. */
+/** `rev` (grammar.ts cardRev): belongs on a positional button. Without it an answer is refused as out of date, and a custom button too once the card's content has changed. */
 export const callbackData = (short: string, action: string, rev?: string) => `v1:${short}:${rev ? `${rev}:` : ''}${action}`;
 const payloadOf = (item: Item) => (item.payload ?? {}) as { fix?: string; start?: number; link?: string; source_label?: string; detail?: string; copy?: string; links?: Record<string, string> };
 const PM_MAX = 4000;
