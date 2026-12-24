@@ -55,15 +55,17 @@ export function datedSnooze(action: string, now: number, tz: string): { code: st
 
 const cb = (short: string, a: string, rev?: string) => `v1:${short}:${rev ? `${rev}:` : ''}${a}`;
 
-/** The revision a positional button (an answer a0..a2, a custom c1..c3) is drawn for, 14 hex: the content hash plus `meta`, which holds the question and its answers and is not in that hash.
- *  The button carries it, so a press on an older keyboard never reads the current list. A mismatch detector (cyrb53), not a signature: only the owner's presses get here. */
-export function cardRev(item: Item): string {
+/** 14 hex of a text, for a button to say what it was drawn for. A mismatch detector (cyrb53), not a signature: only the owner's presses get here. */
+export function digest14(text: string): string {
   let a = 0xdeadbeef, b = 0x41c6ce57;
-  for (const ch of `${item.hash}\n${JSON.stringify(metaOf(item))}`) { const c = ch.codePointAt(0)!; a = Math.imul(a ^ c, 0x9e3779b1); b = Math.imul(b ^ c, 0x5f356495); }
+  for (const ch of text) { const c = ch.codePointAt(0)!; a = Math.imul(a ^ c, 0x9e3779b1); b = Math.imul(b ^ c, 0x5f356495); }
   a = Math.imul(a ^ (a >>> 16), 0x85ebca6b) ^ Math.imul(b ^ (b >>> 13), 0xc2b2ae35);
   b = Math.imul(b ^ (b >>> 16), 0x85ebca6b) ^ Math.imul(a ^ (a >>> 13), 0xc2b2ae35);
   return (2 ** 32 * (0x1fffff & b) + (a >>> 0)).toString(16).padStart(14, '0');
 }
+/** The revision a positional button (an answer a0..a2, a custom c1..c3) is drawn for: the content hash plus `meta`, which holds the question and its answers and is not in that hash.
+ *  The button carries it, so a press on an older keyboard never reads the current list. */
+export const cardRev = (item: Item): string => digest14(`${item.hash}\n${JSON.stringify(metaOf(item))}`);
 
 /** The decision card's keyboard rows for one menu state. `extras` = the details button, other custom buttons, link, copy: the first three are shown. */
 export function decisionRows(item: Item, menu: Menu, extras: GButton[], ctx: GrammarCtx = {}): GButton[][] {

@@ -134,8 +134,45 @@ test('a Yes counts only while the message shows this question: an edit that fail
   await r.db.prepare("UPDATE items SET rendered_hash = 'what an earlier render left'").run();
   assert.match(String(await r.press(yes)), /the card changed/);
   assert.equal(r.events.length, 0);
-  assert.equal(await r.press(yes), 'sending', 'v1:<short>:sy_<hash12> itself is unchanged');
+  assert.equal(await r.press(yes), 'sending', 'the same question, and now it is on the screen');
   assert.equal(r.events.length, 1);
+});
+
+test('a Yes from an earlier question sends nothing, also when the mail now on the card has the same content', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail());
+  await r.press(r.button('✉️ Send'));
+  const first = r.button(/^Yes, send/);
+  for (const [n, over] of [{ account: 'home' }, { id: 'r-2' }].entries()) {
+    const at = T0 + (3 + n) * MIN;
+    await attach(r, 'gmail:1', mail(over), at);
+    await r.press(r.button('✉️ Send'), at);
+    assert.match(String(await r.press(first, at)), /out of date/, JSON.stringify(over));
+  }
+  const second = r.button(/^Yes, send/);   // the same draft, asked twice
+  await r.press(r.button('Cancel'), T0 + 5 * MIN);
+  await r.press(r.button('✉️ Send'), T0 + 6 * MIN);
+  assert.match(String(await r.press(second, T0 + 6 * MIN)), /out of date/);
+  assert.equal(r.events.length, 0);
+  assert.equal((await r.db.prepare('SELECT COUNT(*) AS n FROM draft_sends').first<{ n: number }>())!.n, 0);
+  assert.equal(await r.press(r.button(/^Yes, send/), T0 + 6 * MIN), 'sending');
+  assert.equal(r.events.length, 1);
+});
+
+test('format before tokens, v1:<short>:sy_<hash12>: never sends, and an open question gets a Yes that works', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail());
+  await r.press(r.button('✉️ Send'));
+  const it = await r.get('gmail:1'), old = `v1:${it.short}:sy_${'a'.repeat(12)}`;
+  await r.db.prepare('UPDATE items SET rendered_hash = ?').bind(it.rendered_hash!.replace(/:y[0-9a-f]{14}$/, '')).run();   // as the previous version left it
+  const edits = r.tg.calls.filter(c => c.op === 'edit').length;
+  assert.match(String(await r.press(old)), /the card changed/);
+  assert.equal(r.tg.calls.filter(c => c.op === 'edit').length, edits + 1, 'the live message gets the new button');
+  assert.match(String(await r.press(old)), /out of date/);
+  assert.equal(r.events.length, 0);
+  assert.equal(await r.press(r.button(/^Yes, send/)), 'sending');
 });
 
 const confirm = async (r: Rig, now = T0 + MIN) => { await r.press(r.button('✉️ Send'), now); return r.press(r.button(/^Yes, send/), now); };

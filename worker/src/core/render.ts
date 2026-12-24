@@ -5,7 +5,7 @@ import { ACTIONS, type Item } from './contract.ts';
 import { digestViews } from './digest.ts';
 import { foldedProse, linkify, metaLine, metaOf, parseRoll, rollView } from './roll.ts';
 import { cards } from './cardconfig.ts';
-import { accountLabel, COPY_MAX, type DraftInfo, draftOf, phaseOf, replyOf } from './drafts.ts';
+import { accountLabel, confirmToken, COPY_MAX, type DraftInfo, draftOf, phaseOf, replyOf } from './drafts.ts';
 import { S, t } from './strings.ts';
 import { afterKey, afterRows, cardRev, decisionRows, type GrammarCtx, type Menu } from './grammar.ts';
 
@@ -75,7 +75,7 @@ export function workingKeyboard(item: Item, x: GrammarCtx = {}): Markup {
 }
 
 const confirmKeyboard = (item: Item, draft: DraftInfo, whole: boolean): Markup => ({ inline_keyboard: [[
-  ...(whole ? [{ text: t('send_yes_btn', { to: draft.to }).slice(0, 60), callback_data: callbackData(item.short, `sy_${draft.hash.slice(0, 12)}`), style: 'danger' } as Button] : []), { text: S.cancel_btn, callback_data: callbackData(item.short, 'sn') }]] });
+  ...(whole ? [{ text: t('send_yes_btn', { to: draft.to }).slice(0, 60), callback_data: callbackData(item.short, `sy_${confirmToken(item)}`), style: 'danger' } as Button] : []), { text: S.cancel_btn, callback_data: callbackData(item.short, 'sn') }]] });
 
 function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number, stale: number, calm: boolean, x: GrammarCtx): Markup {
   const state = item.actions.filter(a => ACTIONS[a]?.tier === 'state');  // draft-tier buttons are the grammar's and the custom ones
@@ -144,7 +144,7 @@ function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number
 
 const hanging = (item: Item, now: number) => Math.floor((now - item.first_seen) / DAY);
 /** What the live message shows: equal to `rendered_hash` when Telegram has the current card. */
-export const renderKey = (item: Item, now: number, held = 0) => `${item.hash}${replyOf(item) ? ':r' + replyOf(item)!.hash.slice(0, 8) + (replyOf(item)!.missing ?? '').length : ''}${draftOf(item)?.missing ? ':m' + draftOf(item)!.missing!.length : ''}${held ? ':h' + held : ''}:${item.kind === 'decision' ? hanging(item, now) : 0}${item.working ? ':w' + item.working : ''}${payloadOf(item).detail ? ':d' + payloadOf(item).detail!.length : ''}${item.custom.length || metaOf(item).answers || draftOf(item) ? ':q' + cardRev(item) : ''}${draftOf(item) ? ':g' + draftOf(item)!.hash.slice(0, 8) + phaseOf(item).s + phaseOf(item).at : ''}`;
+export const renderKey = (item: Item, now: number, held = 0) => `${item.hash}${replyOf(item) ? ':r' + replyOf(item)!.hash.slice(0, 8) + (replyOf(item)!.missing ?? '').length : ''}${draftOf(item)?.missing ? ':m' + draftOf(item)!.missing!.length : ''}${held ? ':h' + held : ''}:${item.kind === 'decision' ? hanging(item, now) : 0}${item.working ? ':w' + item.working : ''}${payloadOf(item).detail ? ':d' + payloadOf(item).detail!.length : ''}${item.custom.length || metaOf(item).answers || draftOf(item) ? ':q' + cardRev(item) : ''}${draftOf(item) ? ':g' + draftOf(item)!.hash.slice(0, 8) + phaseOf(item).s + phaseOf(item).at + (phaseOf(item).s === 'confirm' ? ':y' + confirmToken(item) : '') : ''}`;
 
 function when(ms: number, tz: string): string {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: tz, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })

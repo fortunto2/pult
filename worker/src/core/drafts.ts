@@ -4,6 +4,7 @@
 import type { Item } from './contract.ts';
 import { cards } from './cardconfig.ts';
 import { settle } from './fsm.ts';
+import { digest14 } from './grammar.ts';
 import { applySettle, getItem, setUi } from './store.ts';
 import { S, t } from './strings.ts';
 import { parts } from './tz.ts';
@@ -18,6 +19,8 @@ export type DraftPhase = 'ready' | 'confirm' | 'sending' | 'sent' | 'failed' | '
 export interface DraftState { s: DraftPhase; at: number; note?: string; to?: string }
 export const draftOf = (item: Item): DraftInfo | null => ((item.payload as { draft?: DraftInfo } | null)?.draft ?? null);
 export const phaseOf = (item: Item): DraftState => ((item.payload as { draft_state?: DraftState } | null)?.draft_state ?? { s: 'ready', at: 0 });
+/** What «Yes, send» answers: this very question, about this account, provider draft and content, asked at this moment. The button carries it, so a Yes of an earlier question sends nothing, also when the content is the same. */
+export const confirmToken = (item: Item): string => { const d = draftOf(item); return digest14(JSON.stringify([d?.account, d?.id, d?.hash, phaseOf(item).at])); };
 
 const str = (v: unknown, max: number): string | null => (typeof v === 'string' && v.length <= max ? v : null);
 /** What the runner pushes: validated again here, the account and ids are closed sets and shapes. The hash is the runner's (sha256 over to, cc, subject, body and attachment names). */
@@ -128,8 +131,8 @@ const plainId = (r: SendRow): SendRow => ({ ...r, draft_id: r.draft_id.slice(r.d
 const ownSend = (db: D1Database, userId: number, d: DraftInfo) => db.prepare('SELECT id, state FROM draft_sends WHERE user_id = ? AND account = ? AND hash = ? AND draft_id IN (?, ?)')
   .bind(userId, d.account, d.hash, d.id, scopedId(userId, d)).first<{ id: number; state: string }>();
 
-/** Step 2 "Yes, send": the callback carries the first 12 hex of the hash shown on the card; the stored draft must still be that one. The row is the idempotency key: one per owner, account, provider draft and content (ownSend). */
-export async function tapConfirm(db: D1Database, item: Item, hash12: string, now: number, tz: string, cap: number): Promise<Tap> {
+/** Step 2 "Yes, send": the callback carries the token of the question it was drawn for (confirmToken), and only the open one counts. A button from before tokens carries 12 hex of the content hash, which never equals one. The row is the idempotency key: one per owner, account, provider draft and content (ownSend). */
+export async function tapConfirm(db: D1Database, item: Item, token: string, now: number, tz: string, cap: number): Promise<Tap> {
   const d = draftOf(item), ph = phaseOf(item);
   if (!d || !['new', 'shown'].includes(item.state)) return { toast: NOT_NOW(), render: false };
   if (ph.s === 'sending') return { toast: S.send_already_sending, render: false };
@@ -138,7 +141,7 @@ export async function tapConfirm(db: D1Database, item: Item, hash12: string, now
     if (ph.s === 'confirm') await patch(db, item, undefined, { s: 'ready', at: now }, now, 'confirm expired');
     return { toast: S.send_confirm_expired, render: ph.s === 'confirm' };
   }
-  if (d.hash.slice(0, 12) !== hash12) return { toast: S.send_card_changed, render: false };
+  if (token !== confirmToken(item)) return { toast: S.tap_outdated, render: true };
   const prev = await ownSend(db, item.user_id, d);
   if (prev && (prev.state === 'sent')) { await patch(db, item, undefined, { s: 'sent', at: now, to: d.to }, now, 'tap on a sent draft'); return { toast: S.send_already_sent, render: true }; }
   if (prev && (prev.state === 'queued' || prev.state === 'sending')) return { toast: S.send_already_sending, render: false };

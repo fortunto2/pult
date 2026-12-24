@@ -45,7 +45,7 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
     return text;
   }
   const who = { userId: owner, name: q.name ?? 'owner' };
-  const sy = /^sy_([0-9a-f]{12})$/.exec(action);
+  const sy = /^sy_([0-9a-f]{12}|[0-9a-f]{14})$/.exec(action);   // 12: a button from before confirm tokens, refused in tapConfirm
   if (opts.updateKey && (sy || action === 'rp' || /^c[1-3]$/.test(action)) && await eventByUpdate(db, opts.updateKey)) {   // Telegram delivers this press again and its job exists: marking the card as worked on once more would leave it waiting for a job that never comes
     const text = await answer(S.already_running);
     await reconcile(db, tg, owner, now, tz, sleep);
