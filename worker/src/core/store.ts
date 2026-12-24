@@ -2,6 +2,7 @@
 // zero rows matched means somebody else got there first, and nothing is logged.
 import { WORK_HOURS, type Incoming, type Item, type LogRow, type State } from './contract.ts';
 import { cardRev } from './grammar.ts';
+import { partOf } from './roll.ts';
 import { sweepItem, transition, unwork, upsert, work, type UpsertResult } from './fsm.ts';
 
 type Row = Record<string, unknown>;
@@ -48,11 +49,13 @@ const writeAll = (db: D1Database, i: Item, reopen: boolean) =>
       ...(reopen ? [i.first_seen, i.expires_at] : []), i.user_id, i.id, i.hash);
 
 /** Insert / touch / update / reopen. Returns what happened so the caller knows whether to render. A write holds only for the card as it was read (state, content, payload): when the owner answered it
- *  or a draft arrived in between, it is read again, so an answer to the old question never lands on the new one. Throws when the card changes on every try. */
-export async function upsertItem(db: D1Database, userId: number, inc: Incoming, now: number, by = 'job'): Promise<UpsertResult> {
+ *  or a draft arrived in between, it is read again, so an answer to the old question never lands on the new one. Throws when the card changes on every try. Null: a part of a long note would overwrite an item that is not that note's. */
+export async function upsertItem(db: D1Database, userId: number, inc: Incoming, now: number, by = 'job'): Promise<UpsertResult | null> {
   for (let attempt = 0; attempt < 5; attempt++) {
     const row = await db.prepare('SELECT * FROM items WHERE user_id = ? AND id = ?').bind(userId, inc.id).first<Row>(), existing = row && rowToItem(row);
     const asRead = [userId, inc.id, row?.hash ?? null, row?.state ?? null, row?.payload ?? null];
+    const part = partOf(inc);
+    if (part && existing && partOf(existing) !== part) return null;
     const r = upsert(existing, inc, userId, now, by);
     const i = r.item;
     if (r.kind === 'insert') {
@@ -84,9 +87,10 @@ export async function upsertItem(db: D1Database, userId: number, inc: Incoming, 
 
 /** The job a write to a card speaks for. `told`: it carries that job's verdict (`events.settle`). */
 interface JobWord { id: number; told: boolean }
-// The last job of a card decides about it: this write holds only while no other one waits or runs and, for a verdict, while it is still on the event; the same batch takes it off when the write went through, so it counts once.
+// The last job of a card decides about it: this write holds only while no other one waits or runs and, for a verdict, while it is still on the event and no job of the card was stopped or given up after it; the same batch takes it off when the write went through, so it counts once.
 const LAST_JOB = " AND NOT EXISTS (SELECT 1 FROM events e WHERE e.user_id = items.user_id AND e.item_id = items.id AND e.id != ? AND e.status IN ('queued','running'))";
-const ifLast = (job?: JobWord) => job ? LAST_JOB + (job.told ? ' AND EXISTS (SELECT 1 FROM events v WHERE v.id = ? AND v.settle IS NOT NULL)' : '') : '';
+const ifLast = (job?: JobWord) => job ? LAST_JOB + (job.told ? ` AND EXISTS (SELECT 1 FROM events v WHERE v.id = ? AND v.settle IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM events w WHERE w.user_id = v.user_id AND w.item_id = v.item_id AND w.status IN ('stopped','failed','expired') AND (w.acked_at, w.id) > (v.acked_at, v.id)))` : '') : '';
 const jobArgs = (job?: JobWord) => job ? (job.told ? [job.id, job.id] : [job.id]) : [];
 const settled = (db: D1Database, job?: JobWord) => job ? [db.prepare('UPDATE events SET settle = NULL WHERE id = ? AND changes() > 0').bind(job.id)] : [];   // after logStmt: only when the card changed
 

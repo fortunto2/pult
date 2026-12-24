@@ -83,6 +83,7 @@ export async function itemsRoute(req: Request, u: URL, env: Env, tg: Tg, tz: str
       if (Object.keys(links).length) inc.payload = { ...(inc.payload as object | null ?? {}), links };
     }
     const r = await upsertItem(env.DB, owner, inc, now, 'job');
+    if (!r) return json({ error: 'this id belongs to another note' }, 409);   // bot-say then sends the part as a plain message
     let errors: string[] = [];
     if (r.kind === 'insert') await supersede(env.DB, owner, inc.id, now);   // a new note of a stream closes the earlier ones before the render
     const dropped = Number.isInteger(raw?.parts) && (inc.kind === 'digest' || inc.kind === 'inbox') ? await dropParts(env.DB, owner, inc.id, raw!.parts as number, now) : 0;

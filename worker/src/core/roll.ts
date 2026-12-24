@@ -47,6 +47,8 @@ export function parseMeta(x: unknown): MetaFields | null {
   return Object.keys(out).length ? out : null;
 }
 
+/** The note whose text this item goes on with (bot-say cuts a long one into `key`, `key.2`, ...). */
+export const partOf = (item: { payload?: unknown }) => (item.payload as { part_of?: string } | null | undefined)?.part_of;
 export const metaOf = (item: Item): MetaFields => ((item.payload ?? {}) as { meta?: MetaFields }).meta ?? {};
 
 /** Bare URLs become named links (the domain when no name is given); everything else is escaped. For prose inside cards. */

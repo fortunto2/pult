@@ -124,7 +124,7 @@ export async function beat(db: D1Database, id: number, lease: string | undefined
 export async function finish(db: D1Database, id: number, lease: string | undefined, status: 'done' | 'failed' | 'stopped' | 'requeue', now: number, settle: QEvent['settle'] = null): Promise<boolean> {
   if (!lease) return false;
   // requeue: the usage limit hit mid-turn; the event goes back to the queue and the try does not count
-  if (status === 'requeue') return (await db.prepare("UPDATE events SET status = CASE WHEN stop_requested = 1 THEN 'stopped' ELSE 'queued' END, leased_until = NULL, attempts = MAX(attempts - 1, 0), lease_id = NULL WHERE id = ? AND status = 'running' AND lease_id = ?").bind(id, lease).run()).meta.changes > 0;
+  if (status === 'requeue') return (await db.prepare("UPDATE events SET status = CASE WHEN stop_requested = 1 THEN 'stopped' ELSE 'queued' END, acked_at = CASE WHEN stop_requested = 1 THEN ? END, leased_until = NULL, attempts = MAX(attempts - 1, 0), lease_id = NULL WHERE id = ? AND status = 'running' AND lease_id = ?").bind(now, id, lease).run()).meta.changes > 0;
   const end = db.prepare("UPDATE events SET status = ?, acked_at = ?, leased_until = NULL, settle = ? WHERE id = ? AND status = 'running' AND lease_id = ?").bind(status, now, settle, id, lease);
   // the job that ends last has the last word: a verdict of an earlier one that the card has not heard yet no longer counts
   const older = settle ? [db.prepare('UPDATE events SET settle = NULL WHERE changes() > 0 AND settle IS NOT NULL AND id != ?1 AND (user_id, item_id) = (SELECT user_id, item_id FROM events WHERE id = ?1)').bind(id)] : [];

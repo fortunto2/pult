@@ -3,7 +3,7 @@
 // Every op carries Telegram-HTML (`pm`), a plain-text twin and, for long notes, rich `html`: the worker's RICH var picks one.
 import { ACTIONS, type Item } from './contract.ts';
 import { digestViews } from './digest.ts';
-import { foldedProse, linkify, metaLine, metaOf, parseRoll, rollView } from './roll.ts';
+import { foldedProse, linkify, metaLine, metaOf, parseRoll, partOf, rollView } from './roll.ts';
 import { cards } from './cardconfig.ts';
 import { accountLabel, confirmToken, COPY_MAX, type DraftInfo, draftOf, phaseOf, replyOf } from './drafts.ts';
 import { S, t } from './strings.ts';
@@ -39,8 +39,6 @@ const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replac
 export const callbackData = (short: string, action: string, rev?: string) => `v1:${short}:${rev ? `${rev}:` : ''}${action}`;
 const payloadOf = (item: Item) => (item.payload ?? {}) as { fix?: string; start?: number; link?: string; source_label?: string; detail?: string; copy?: string; links?: Record<string, string> };
 const PM_MAX = 4000;
-/** The note whose text this item goes on with (bot-say cuts a long one into `key`, `key.2`, ...). */
-export const partOf = (item: Item) => (item.payload as { part_of?: string } | null)?.part_of;
 
 export { linkify };
 export const SNOOZE_MENU = 'snooze_menu', SNOOZE_BACK = 'snooze_back', REVEAL = 'reveal', STALE = 'stale';

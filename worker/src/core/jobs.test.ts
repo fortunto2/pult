@@ -8,10 +8,11 @@ import type { Env } from './env.ts';
 import { cardRev, undoRev } from './grammar.ts';
 import { hourly } from './hourly.ts';
 import { grammyTg } from './tg.ts';
-import { beat, enqueue, finish, getEvent, pull, recordLiveSeen, requestStop } from './queue.ts';
+import { beat, enqueue, finish, getEvent, pull, recordLiveSeen, recover, requestStop } from './queue.ts';
 import { callbackData, keyboard, render } from './render.ts';
 import { getItem } from './store.ts';
 import { liveSession } from './sessions.ts';
+import { putSetting } from './settings.ts';
 import { dropParts } from './streams.ts';
 import { makeDb } from './testkit.ts';
 import { telegramStub } from './tgstub.ts';
@@ -295,12 +296,34 @@ test('a verdict that another job overtakes between the read and the write is not
   let telling = false, overtaken = false;
   e.DB.prepare = (sql: string) => { if (/^UPDATE items SET state = \?, snooze_until/.test(sql)) telling = true; return prepare(sql); };
   e.DB.batch = (async (list: D1PreparedStatement[]) => {
-    const r = await batch(list);
-    if (telling && !overtaken) { overtaken = true; await ack(e, b as never, { item_result: 'reopen' }); }   // A's word was refused because B runs, and now B ends
-    return r;
+    if (telling && !overtaken) { overtaken = true; await finish(e.DB, b.id, b.lease_id, 'done', Date.now(), 'reopen'); }   // B ends before A's write; the card itself has not changed yet
+    return batch(list);
   }) as typeof e.DB.batch;
   await ack(e, a, { item_result: 'done' });
-  assert.deepEqual([overtaken, (await card(e)).state, (await card(e)).working], [true, 'new', null]);
+  assert.deepEqual([overtaken, (await card(e)).state], [true, 'snoozed'], 'A no longer speaks for the card');
+  await hourly(e, quiet, 'UTC');
+  assert.deepEqual([(await card(e)).state, (await card(e)).working], ['new', null], 'B does');
+});
+
+for (const how of ['in the queue', 'by a requeue', 'when its lease ran out']) test(`a job stopped ${how} also takes the last word from an earlier verdict`, async () => {
+  const e = env(), { a, b } = await two(e), now = Date.now();
+  await finish(e.DB, a.id, a.lease_id, 'done', now, 'done');   // and its worker dies here
+  if (how === 'in the queue') await e.DB.prepare("UPDATE events SET status = 'queued', lease_id = NULL WHERE id = ?").bind(b.id).run();
+  await requestStop(e.DB, OWNER, (await getEvent(e.DB, b.id))!.session_id!, now + 1);
+  if (how === 'by a requeue') await finish(e.DB, b.id, b.lease_id, 'requeue', now + 1);
+  if (how === 'when its lease ran out') { await e.DB.prepare('UPDATE events SET leased_until = 1 WHERE id = ?').bind(b.id).run(); await recover(e.DB, now + 1); }
+  assert.equal((await getEvent(e.DB, b.id))!.status, 'stopped');
+  await hourly(e, quiet, 'UTC');
+  assert.deepEqual([(await card(e)).state, (await card(e)).working], ['new', null]);
+});
+
+test('a part of a long note never overwrites a note of its own', async () => {
+  const e = env();
+  await api(e, '/items', { id: 'n.2', kind: 'digest', title: 'Own', body: 'b' });
+  const part = { id: 'n.2', kind: 'digest', title: 'T 2', body: 'c', payload: { part_of: 'n' } };
+  assert.match((await api(e, '/items', part)).error, /another note/);
+  assert.equal((await getItem(e.DB, OWNER, 'n.2'))!.title, 'Own');
+  for (const body of ['c', 'd']) assert.equal((await api(e, '/items', { ...part, id: 'n.3', body })).state, 'shown', 'its own part is written and rewritten');
 });
 
 test('details that lose the race with a feed are refused aloud, so the runner sends them to the chat', async () => {
@@ -315,4 +338,18 @@ test('one broken payload does not stop the other notes', async () => {
   await api(e, '/items', { id: 'bad', kind: 'digest', title: 'T', body: 'a' });
   await e.DB.prepare("UPDATE items SET payload = '{oops' WHERE id = 'bad'").run();
   assert.equal(await dropParts(e.DB, OWNER, 'n', 1, Date.now()), 0);
+});
+
+test('an answer part said again under its key is one message, and its key goes after three days', async () => {
+  const e = env(), now = Date.now();
+  await enqueue(e.DB, { user_id: OWNER, session_id: 's1', text: 'x', priority: 0 }, now);
+  const sid = (await liveSession(e.DB, OWNER, 'x', now, 'UTC')).id, sent = () => stub.calls.filter(c => c.method === 'sendMessage').length, before = sent();
+  for (let i = 0; i < 2; i++) await api(e, `/sessions/${sid}/say`, { text: 'part', key: 'ans:7:1' });
+  assert.equal(sent() - before, 1);
+  await putSetting(e.DB, 'other', '1', now - 9 * 86400e3);
+  const keys = async () => (await e.DB.prepare("SELECT key FROM settings WHERE key IN ('key:ans:7:1','other') ORDER BY key").all<{ key: string }>()).results.map(r => r.key);
+  await hourly(e, quiet, 'UTC', now + 86400e3);
+  assert.deepEqual(await keys(), ['key:ans:7:1', 'other']);
+  await hourly(e, quiet, 'UTC', now + 4 * 86400e3);
+  assert.deepEqual(await keys(), ['other']);
 });

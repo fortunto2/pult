@@ -585,7 +585,7 @@ def test_voice_event_shows_the_transcribing_stage_before_the_turn_and_answers_in
     run([init(), result("**ok**")], event={"files": [{"file_id": "v1", "kind": "voice", "name": "voice.ogg"}]})
     prog = [c[2]["text"] for c in w.calls if c[1].endswith("/say") and c[2].get("key") == "prog:7" and not c[2].get("delete")]
     assert prog[:2] == ["working...", "transcribing..."]
-    answer = [c for c in w.calls if c[1].endswith("/say") and not c[2].get("key") and c[2].get("text") == "**ok**"]
+    answer = [c for c in w.calls if c[1].endswith("/say") and c[2].get("text") == "**ok**"]
     assert answer and "fmt" not in answer[0][2]                                              # the answer keeps the default (Markdown) mode
 
 
@@ -850,7 +850,7 @@ def test_an_outage_in_the_middle_of_a_long_answer_sends_only_the_rest(env, monke
     real, sent = sr.call, []
 
     def call(cfg, method, path, body=None, raw=False):
-        if path.endswith("/say") and (body or {}).get("text") and not (body or {}).get("key"):
+        if path.endswith("/say") and (body or {}).get("text") and not body.get("key", "").startswith("prog:"):
             if len(sent) == 1:
                 raise TimeoutError("down")
             sent.append(body["text"])
@@ -1058,3 +1058,25 @@ def test_a_stopped_message_never_reaches_a_plugin(env, monkeypatch):
     monkeypatch.setitem(sr.LEASE, "stop", True)
     assert run([init(), result("no")]) == 0
     assert "owner_text" not in seen and w.acks() == [{"status": "stopped"}]
+
+
+def test_a_part_whose_reply_was_lost_goes_out_under_the_same_key(env, monkeypatch):
+    w, _, tmp = env
+    monkeypatch.setattr(sr, "RETRY_WAITS", (0.01, 0.01))
+    real, lost = sr.call, [True] * 3
+
+    def call(cfg, method, path, body=None, raw=False):
+        out = real(cfg, method, path, body, raw)
+        if path.endswith("/say") and str((body or {}).get("key", "")).startswith("ans:") and lost:
+            lost.pop()
+            raise TimeoutError("the worker took it, its answer was lost")
+        return out
+
+    monkeypatch.setattr(sr, "call", call)
+    long = "a" * 3000 + "\n" + "b" * 3000
+    assert leased_again(tmp, monkeypatch, [init(), result(long)], attempts=1) == (2, True)
+    assert leased_again(tmp, monkeypatch, [init(), result(long)], attempts=2) == (0, False)
+    keys = {}
+    for s in w.says():
+        keys.setdefault(s["key"], set()).add(s["text"][0])
+    assert sorted(map(sorted, keys.values())) == [["a"], ["b"]], "one key for a part on every try and lease, another for the next part"

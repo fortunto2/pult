@@ -20,6 +20,8 @@ export const setPause = (db: D1Database, until: number) => putSetting(db, 'pause
 /** A living message: the id a key points at (edited in place by the next say with the same key). Forgotten after three days. */
 export const keyedMessage = async (db: D1Database, key: string, now = Date.now()) => Number(await getSetting(db, `key:${key}`, 3 * DAY, now)) || 0;
 export const setKeyedMessage = (db: D1Database, key: string, id: number) => putSetting(db, `key:${key}`, String(id));
+/** The runner keys every part of an answer (`ans:<event>:<parts left>`), so one row each: gone when nobody reads them any more. */
+export const pruneAnswerKeys = (db: D1Database, now: number) => db.prepare("DELETE FROM settings WHERE key LIKE 'key:ans:%' AND at < ?").bind(now - 3 * DAY).run();
 export const clearKeyedMessage = (db: D1Database, key: string) => delSetting(db, `key:${key}`);
 
 // --- live switches: the deploy-time default is a variable, the live value is a D1 row of the same name, so a deploy from any checkout cannot flip one ---
