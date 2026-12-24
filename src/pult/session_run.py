@@ -19,6 +19,7 @@ PULT_PROGRESS, PULT_DRAFT_S, HEARTBEAT_S, PROGRESS_S.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -307,7 +308,8 @@ def deliver(cfg: Cfg, ev: dict, rec: dict) -> bool:
     for wait in (*RETRY_WAITS, None):
         try:
             while rec["parts"]:
-                key = f"ans:{ev['id']}:{len(rec['parts'])}"   # the same for this part on every try: when only the worker's answer was lost, it finds the message and sends no second one
+                # what is still to be said, so the same on every try (when only the worker's reply was lost, it finds the message and sends no second one) and another one for another answer
+                key = f"ans:{ev['id']}:{hashlib.sha1(json.dumps(rec['parts']).encode()).hexdigest()[:12]}"
                 say(cfg, ev.get("session_id"), rec["parts"][0], key=key, reply_to=rec.get("reply_to"), loud=bool(rec.get("loud")) and len(rec["parts"]) == 1)
                 rec = {**rec, "parts": rec["parts"][1:], "reply_to": None}
                 record(cfg, ev, rec)

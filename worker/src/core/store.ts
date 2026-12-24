@@ -48,14 +48,15 @@ const writeAll = (db: D1Database, i: Item, reopen: boolean) =>
     .bind(i.kind, i.urgency, i.last_seen, i.source, i.title, i.body, JSON.stringify(i.actions), J(i.payload), i.origin_user, i.loud ? 1 : 0, JSON.stringify(i.custom),
       ...(reopen ? [i.first_seen, i.expires_at] : []), i.user_id, i.id, i.hash);
 
+export class OtherNote extends Error {}
 /** Insert / touch / update / reopen. Returns what happened so the caller knows whether to render. A write holds only for the card as it was read (state, content, payload): when the owner answered it
- *  or a draft arrived in between, it is read again, so an answer to the old question never lands on the new one. Throws when the card changes on every try. Null: a part of a long note would overwrite an item that is not that note's. */
-export async function upsertItem(db: D1Database, userId: number, inc: Incoming, now: number, by = 'job'): Promise<UpsertResult | null> {
+ *  or a draft arrived in between, it is read again, so an answer to the old question never lands on the new one. Throws when the card changes on every try. An OtherNote when a part of a long note would overwrite an item that is not that note's. */
+export async function upsertItem(db: D1Database, userId: number, inc: Incoming, now: number, by = 'job'): Promise<UpsertResult> {
   for (let attempt = 0; attempt < 5; attempt++) {
     const row = await db.prepare('SELECT * FROM items WHERE user_id = ? AND id = ?').bind(userId, inc.id).first<Row>(), existing = row && rowToItem(row);
     const asRead = [userId, inc.id, row?.hash ?? null, row?.state ?? null, row?.payload ?? null];
     const part = partOf(inc);
-    if (part && existing && partOf(existing) !== part) return null;
+    if (part && existing && partOf(existing) !== part) throw new OtherNote(inc.id);
     const r = upsert(existing, inc, userId, now, by);
     const i = r.item;
     if (r.kind === 'insert') {

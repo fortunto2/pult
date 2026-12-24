@@ -6,7 +6,7 @@ import { reconcile } from './reconcile.ts';
 import { dropParts, supersede } from './streams.ts';
 import { digestLinks } from './digest.ts';
 import { parseMeta, parseRoll } from './roll.ts';
-import { applyAction, applyExpire, applyUnwork, getItem, itemLog, listItems, setDetail, setUrgency, upsertItem } from './store.ts';
+import { OtherNote, applyAction, applyExpire, applyUnwork, getItem, itemLog, listItems, setDetail, setUrgency, upsertItem } from './store.ts';
 import type { Tg } from './tg.ts';
 
 const hex = async (s: string) => [...new Uint8Array(await crypto.subtle.digest('SHA-1', new TextEncoder().encode(s)))].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -82,7 +82,7 @@ export async function itemsRoute(req: Request, u: URL, env: Env, tg: Tg, tz: str
       const links = digestLinks((prev?.payload as { links?: unknown } | null)?.links, prev?.body ?? null, inc.body);
       if (Object.keys(links).length) inc.payload = { ...(inc.payload as object | null ?? {}), links };
     }
-    const r = await upsertItem(env.DB, owner, inc, now, 'job');
+    const r = await upsertItem(env.DB, owner, inc, now, 'job').catch(e => { if (e instanceof OtherNote) return null; throw e; });
     if (!r) return json({ error: 'this id belongs to another note' }, 409);   // bot-say then sends the part as a plain message
     let errors: string[] = [];
     if (r.kind === 'insert') await supersede(env.DB, owner, inc.id, now);   // a new note of a stream closes the earlier ones before the render

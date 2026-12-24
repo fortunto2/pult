@@ -162,9 +162,12 @@ def put_items(parts: list[dict]) -> int:
         body = {**parts[0], "parts": total} if "part_of" not in (parts[0].get("payload") or {}) else parts[0]
         try:
             r = post("/items", body)
-        except OSError:   # once more: the same content posted twice is one item
-            time.sleep(RETRY_S)
-            r = post("/items", body)
+        except OSError as e:
+            if getattr(e, "code", None) == 409:   # the id belongs to another note: this part as a message of its own, the next ones as items again
+                r = say(f"{body['title']}\n{body['body']}", silent=True)
+            else:   # once more: the same content posted twice is one item
+                time.sleep(RETRY_S)
+                r = post("/items", body)
         first = first or r.get("message_id") or 0
         parts.pop(0)
     return first

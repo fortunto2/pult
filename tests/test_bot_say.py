@@ -246,3 +246,21 @@ def test_a_failure_in_the_middle_sends_only_what_is_missing(monkeypatch, capsys)
 def test_a_roll_title_fits_the_worker_in_its_own_units():
     (r,) = bs.roll_item("k", "digest", {"title": "\U0001f4e6" * 151, "sections": []})
     assert bs.u16(r["title"]) == 300
+
+
+def test_a_part_whose_id_is_taken_goes_out_alone_and_the_next_ones_stay_items(monkeypatch):
+    import urllib.error
+
+    calls = []
+
+    def post(path, body):
+        calls.append((path, body.get("id"), body.get("key")))
+        if body.get("id") == "n.2":
+            raise urllib.error.HTTPError(path, 409, "another note", None, None)
+        return {"message_id": 5}
+
+    monkeypatch.setattr(bs, "post", post)
+    parts = bs.item_parts("T\n" + "\n".join(f"line {n} " + "z" * 60 for n in range(130)), "n", "digest")
+    assert len(parts) == 3
+    bs.put_items(parts)
+    assert calls == [("/items", "n", None), ("/items", "n.2", None), ("/say", None, None), ("/items", "n.3", None)]

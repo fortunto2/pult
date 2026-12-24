@@ -189,7 +189,7 @@ def test_a_plugin_that_takes_every_line_out_is_not_overruled(env, monkeypatch, b
     assert run([init(), {"line": {"type": "assistant", "session_id": SID, "message": {"content": [{"type": "text", "text": "About Zanzibar."}]}}}, {"sleep": 0.3},
                 result("The Zanzibar numbers."), *([{"sleep": 0.6}] if busy else [])]) == 0
     assert "Zanzibar" not in json.dumps(w.calls)
-    assert [s["text"] for s in w.says() if not s.get("key")] == [sr.tr("run.empty")]
+    assert [s["text"] for s in w.says()] == [sr.tr("run.empty")]
     assert w.acks() == [{"status": "done"}]
     w.calls.clear()
     assert run([init(), result("All quiet.")]) == 0
@@ -1080,3 +1080,7 @@ def test_a_part_whose_reply_was_lost_goes_out_under_the_same_key(env, monkeypatc
     for s in w.says():
         keys.setdefault(s["key"], set()).add(s["text"][0])
     assert sorted(map(sorted, keys.values())) == [["a"], ["b"]], "one key for a part on every try and lease, another for the next part"
+    for f in (tmp / "state/results").glob("*.json"):   # another Mac has no record of it and comes to another answer
+        f.unlink()
+    assert leased_again(tmp, monkeypatch, [init(), result("c")], attempts=3) == (0, True)
+    assert w.says()[-1]["text"] == "c" and w.says()[-1]["key"] not in keys, "it does not replace the first one"
