@@ -2,12 +2,14 @@
 // The core view is generic and read-only: open cards, sessions, queue depth and the usage-limit pause, recent runs. Extensions add panels (their own data, declarative).
 // Write-back (card buttons from the app) is behind a D1 switch, `app:write` = '1', off by default; /appwrite on|off flips it.
 import { ACTIONS } from '../contract.ts';
+import { cardRev } from '../grammar.ts';
 import type { AppCtx, Extension, PanelData } from '../extension.ts';
 import { depth } from '../queue.ts';
 import { reconcile } from '../reconcile.ts';
 import { listSessions } from '../sessions.ts';
 import { getSetting, pausedUntil } from '../settings.ts';
 import { applyAction, getByShort, listItems } from '../store.ts';
+import { S } from '../strings.ts';
 import { validateInitData, type InitResult } from './initdata.ts';
 
 const json = (b: unknown, status = 200) => Response.json(b, { status, headers: { 'cache-control': 'no-store' } });
@@ -37,7 +39,7 @@ export async function authenticateUser<X>(req: Request, ctx: AppCtx<X>): Promise
 export async function overview<X>(ctx: AppCtx<X>) {
   const { db, owner, now } = ctx;
   const cards = (await listItems(db, owner, { state: 'open' })).slice(0, 200).map(i => ({
-    short: i.short, title: i.title, body: i.body.slice(0, 1500), kind: i.kind, urgency: i.urgency, state: i.state, since: i.first_seen, snooze_until: i.snooze_until,
+    short: i.short, rev: cardRev(i), title: i.title, body: i.body.slice(0, 1500), kind: i.kind, urgency: i.urgency, state: i.state, since: i.first_seen, snooze_until: i.snooze_until,
     source: i.source, working: i.working, actions: i.actions.filter(a => ACTIONS[a]).map(a => ({ id: a, label: ACTIONS[a].label })),
     link: typeof (i.payload as { link?: unknown } | null)?.link === 'string' && /^https:\/\//.test((i.payload as { link: string }).link) ? (i.payload as { link: string }).link : null,
   }));
@@ -65,10 +67,11 @@ export async function appRoute<X>(req: Request, u: URL, ctx: AppCtx<X>, exts: Ex
   }
   if (route === 'action' && req.method === 'POST') {
     if (!(await writeEnabled(db))) return json({ error: 'write disabled' }, 403);
-    const b = await req.json<{ short?: string; action?: string }>().catch(() => ({} as { short?: string; action?: string }));
+    const b = await req.json<{ short?: string; action?: string; rev?: string }>().catch(() => ({} as { short?: string; action?: string; rev?: string }));
     if (typeof b.short !== 'string' || typeof b.action !== 'string') return json({ error: 'short, action' }, 400);
     const item = await getByShort(db, ctx.owner, b.short);
     if (!item) return json({ error: 'gone' }, 404);
+    if (b.rev !== undefined && b.rev !== cardRev(item)) return json({ error: S.tap_outdated }, 409);   // the page showed an earlier version; a page that sends no rev names its action, not a position
     if (!ACTIONS[b.action] || !item.actions.includes(b.action)) return json({ error: 'not allowed' }, 400);
     const next = await applyAction(db, item, b.action, ctx.now, `app:${ctx.owner}`, ctx.tz);
     if (!next) return json({ error: 'already handled' }, 409);

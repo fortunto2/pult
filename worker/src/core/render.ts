@@ -7,7 +7,7 @@ import { foldedProse, linkify, metaLine, metaOf, parseRoll, rollView } from './r
 import { cards } from './cardconfig.ts';
 import { accountLabel, COPY_MAX, draftOf, phaseOf, replyOf } from './drafts.ts';
 import { S, t } from './strings.ts';
-import { afterKey, afterRows, decisionRows, type GrammarCtx, type Menu } from './grammar.ts';
+import { afterKey, afterRows, cardRev, decisionRows, type GrammarCtx, type Menu } from './grammar.ts';
 
 type Style = { style?: 'danger' | 'success' | 'primary' }   // Bot API: coloured inline button
 export type Button = ({ text: string; callback_data: string } | { text: string; copy_text: { text: string } } | { text: string; url: string } | { text: string; disabled: Record<string, never> }) & Style
@@ -35,7 +35,8 @@ const DAY = 86400e3;
 export const BATCH_QUIET_MS = 10 * 60e3;   // a loud decision within 10 min of the last ring is sent silent
 const BUMP_DEBOUNCE_MS = 2 * 60e3;
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-export const callbackData = (short: string, action: string) => `v1:${short}:${action}`;
+/** `rev` (grammar.ts cardRev): required on a positional button, an answer or a custom one; without it such a press is refused as out of date. */
+export const callbackData = (short: string, action: string, rev?: string) => `v1:${short}:${rev ? `${rev}:` : ''}${action}`;
 const payloadOf = (item: Item) => (item.payload ?? {}) as { fix?: string; start?: number; link?: string; source_label?: string; detail?: string; copy?: string; links?: Record<string, string> };
 const PM_MAX = 4000;
 
@@ -80,7 +81,7 @@ function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number
   const btn = (a: string): Button => ({ text: label(a), callback_data: callbackData(item.short, a), ...(a === 'done' ? { style: hot } : {}) } as Button);
   const customs = (withCustom ? item.custom : []);
   const details = customs.find(c => c.label === S.details);
-  const cb = (c: { id: string; label: string }, text = c.label): Button => ({ text, callback_data: callbackData(item.short, c.id) });  // the instruction stays in the store
+  const cb = (c: { id: string; label: string }, text = c.label): Button => ({ text, callback_data: callbackData(item.short, c.id, cardRev(item)) });  // the instruction stays in the store
   const others = customs.filter(c => c !== details).map(c => cb(c));
   const snoozes = state.filter(a => ACTIONS[a].snooze);
   const snoozeRow: Button[] = menu ? [...snoozes.map(btn), { text: S.back, callback_data: callbackData(item.short, SNOOZE_BACK) }]
@@ -138,7 +139,7 @@ function buildKeyboard(item: Item, withCustom: boolean, menu: Menu, held: number
 }
 
 const hanging = (item: Item, now: number) => Math.floor((now - item.first_seen) / DAY);
-const renderKey = (item: Item, now: number, held = 0) => `${item.hash}${replyOf(item) ? ':r' + replyOf(item)!.hash.slice(0, 8) + (replyOf(item)!.missing ?? '').length : ''}${draftOf(item)?.missing ? ':m' + draftOf(item)!.missing!.length : ''}${held ? ':h' + held : ''}:${item.kind === 'decision' ? hanging(item, now) : 0}${item.working ? ':w' + item.working : ''}${payloadOf(item).detail ? ':d' + payloadOf(item).detail!.length : ''}${draftOf(item) ? ':g' + draftOf(item)!.hash.slice(0, 8) + phaseOf(item).s + phaseOf(item).at : ''}`;
+const renderKey = (item: Item, now: number, held = 0) => `${item.hash}${replyOf(item) ? ':r' + replyOf(item)!.hash.slice(0, 8) + (replyOf(item)!.missing ?? '').length : ''}${draftOf(item)?.missing ? ':m' + draftOf(item)!.missing!.length : ''}${held ? ':h' + held : ''}:${item.kind === 'decision' ? hanging(item, now) : 0}${item.working ? ':w' + item.working : ''}${payloadOf(item).detail ? ':d' + payloadOf(item).detail!.length : ''}${item.custom.length || metaOf(item).answers ? ':q' + cardRev(item) : ''}${draftOf(item) ? ':g' + draftOf(item)!.hash.slice(0, 8) + phaseOf(item).s + phaseOf(item).at : ''}`;
 
 function when(ms: number, tz: string): string {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: tz, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })

@@ -34,7 +34,7 @@ const hm = s => new Date(s * 1000).toLocaleTimeString([], { hour: '2-digit', min
 
 async function api(path, opts) {
   const r = await fetch('/app/api/' + path, Object.assign({ headers: { Authorization: 'tma ' + initData, 'Content-Type': 'application/json' } }, opts || {}));
-  if (!r.ok) throw new Error(r.status === 401 ? 'Open this from Telegram' : r.status === 403 ? (await r.json().catch(() => ({}))).error === 'write disabled' ? 'Write-back is off (/appwrite on)' : 'No access' : 'Error ' + r.status);
+  if (!r.ok) throw new Error(r.status === 401 ? 'Open this from Telegram' : r.status === 403 ? (await r.json().catch(() => ({}))).error === 'write disabled' ? 'Write-back is off (/appwrite on)' : 'No access' : r.status === 409 ? (await r.json().catch(() => ({}))).error || 'Error 409' : 'Error ' + r.status);
   return r.json();
 }
 function row(title, sub, badge, hot, onclick, focus) {
@@ -48,7 +48,7 @@ function cardSheet(c) {
     if (c.body) b.append(el('pre', '', c.body));
     if (c.link) { const a = el('a', '', 'Open source'); a.href = c.link; a.target = '_blank'; a.rel = 'noopener'; b.append(a); }
     const acts = el('div', 'acts');
-    if (S.me.write) for (const a of c.actions) { const btn = el('button', '', a.label); btn.onclick = async () => { btn.disabled = true; try { await api('action', { method: 'POST', body: JSON.stringify({ short: c.short, action: a.id }) }); $('sheet').hidden = true; load(); } catch (e) { btn.textContent = e.message; } }; acts.append(btn); }
+    if (S.me.write) for (const a of c.actions) { const btn = el('button', '', a.label); btn.onclick = async () => { btn.disabled = true; try { await api('action', { method: 'POST', body: JSON.stringify({ short: c.short, action: a.id, rev: c.rev }) }); $('sheet').hidden = true; load(); } catch (e) { btn.textContent = e.message; load(); } }; acts.append(btn); }
     else b.append(el('p', 'note', 'Read-only. Buttons live on the card in the chat.'));
     b.append(acts);
   });

@@ -41,11 +41,21 @@ export function snoozeAt(code: string, now: number, tz: string, free?: string | 
   return n ? localToInstant(addDays(today.date, Number(n[1])), '09:00', tz) : null;
 }
 
-const cb = (short: string, a: string) => `v1:${short}:${a}`;
+const cb = (short: string, a: string, rev?: string) => `v1:${short}:${rev ? `${rev}:` : ''}${a}`;
+
+/** The revision a positional button (an answer a0..a2, a custom c1..c3) is drawn for, 14 hex: the content hash plus `meta`, which holds the question and its answers and is not in that hash.
+ *  The button carries it, so a press on an older keyboard never reads the current list. A mismatch detector (cyrb53), not a signature: only the owner's presses get here. */
+export function cardRev(item: Item): string {
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (const ch of `${item.hash}\n${JSON.stringify(metaOf(item))}`) { const c = ch.codePointAt(0)!; a = Math.imul(a ^ c, 0x9e3779b1); b = Math.imul(b ^ c, 0x5f356495); }
+  a = Math.imul(a ^ (a >>> 16), 0x85ebca6b) ^ Math.imul(b ^ (b >>> 13), 0xc2b2ae35);
+  b = Math.imul(b ^ (b >>> 16), 0x85ebca6b) ^ Math.imul(a ^ (a >>> 13), 0xc2b2ae35);
+  return (2 ** 32 * (0x1fffff & b) + (a >>> 0)).toString(16).padStart(14, '0');
+}
 
 /** The decision card's keyboard rows for one menu state. `extras` = the details button, other custom buttons, link, copy: the first three are shown. */
 export function decisionRows(item: Item, menu: Menu, extras: GButton[], ctx: GrammarCtx = {}): GButton[][] {
-  const t = (text: string, a: string, style?: Style['style']): GButton => ({ text, callback_data: cb(item.short, a), ...(style ? { style } : {}) });
+  const t = (text: string, a: string, style?: Style['style'], rev?: string): GButton => ({ text, callback_data: cb(item.short, a, rev), ...(style ? { style } : {}) });
   const now = ctx.now ?? Date.now(), tz = ctx.tz ?? 'UTC';
   if (menu === 'drop') return [DROP_REASONS.slice(0, 3).map(([c, l]) => t(S[l], c)), [...DROP_REASONS.slice(3).map(([c, l]) => t(S[l], c)), t(S.back, 'snooze_back')].slice(0, 3)];
   if (menu === 'pick') {
@@ -60,7 +70,7 @@ export function decisionRows(item: Item, menu: Menu, extras: GButton[], ctx: Gra
   const answers = metaOf(item).answers;
   const hot = item.urgency === 'now' ? 'danger' : item.urgency === 'today' ? 'primary' : 'success';
   const later = t(S.later_btn, 'snooze_menu'), drop = t(S.not_needed, 'dm');
-  if (answers?.length) return [answers.map((a, i) => t(a.label, `a${i}`, i === 0 ? hot : undefined)), [later, drop, ...extras.slice(0, 1)]];
+  if (answers?.length) return [answers.map((a, i) => t(a.label, `a${i}`, i === 0 ? hot : undefined, cardRev(item))), [later, drop, ...extras.slice(0, 1)]];
   if (ctx.reply) {   // the answer button. Primary when the card's action is an answer (the done verb moves to row 2), otherwise first in row 2.
     const rp = t(S.reply_btn, 'rp', hot);
     if (cards.answerDo?.test(metaOf(item).do ?? '')) return [[rp, later, drop], [t(verbOf(item), 'done'), ...extras.slice(0, 2)]];

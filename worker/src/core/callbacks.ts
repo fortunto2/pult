@@ -3,16 +3,17 @@
 import { ACTIONS } from './contract.ts';
 import { cards } from './cardconfig.ts';
 import { DEFAULT_SENDS_PER_DAY, finishSend, tapCancel, tapConfirm, tapSend } from './drafts.ts';
+import { cardRev } from './grammar.ts';
 import { canReply, keyboard, REVEAL, STALE, SNOOZE_BACK, SNOOZE_MENU } from './render.ts';
 import { reconcile } from './reconcile.ts';
 import { firstFreeDay } from './protected.ts';
 import { grammarTap, isGrammarTap } from './taps.ts';
 import { buttonEvent, replyDraftEvent, type ItemEvent } from './replies.ts';
-import { applyAction, applyUnwork, getByShort, revealHeld, unfoldStale } from './store.ts';
+import { applyAction, applyUnwork, getByShort, neverChanged, revealHeld, unfoldStale } from './store.ts';
 import { S, t } from './strings.ts';
 import type { Tg } from './tg.ts';
 
-const DATA = /^v1:([0-9a-f]{10}):([a-z0-9_]{1,32})$/;
+const DATA = /^v1:([0-9a-f]{10}):(?:([0-9a-f]{14}):)?([a-z0-9_]{1,32})$/;   // the middle part: the revision a positional button was drawn for
 const TOAST: Record<string, string> = { ack: 'toast_ack', done: 'toast_done', drop: 'toast_drop', snooze_1h: 'toast_snooze_1h', snooze_tomorrow: 'toast_snooze_tomorrow', snooze_3d: 'toast_snooze_3d' };
 
 export interface CallbackOpts {
@@ -29,9 +30,16 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
   const answer = async (text: string) => { await tg.answerCallback(q.queryId, text).catch(() => undefined); return text; };
   const m = DATA.exec(q.data);
   if (!m) return answer(S.unknown_button);
-  const [, short, action] = m;
+  const [, short, rev, action] = m;
   const item = await getByShort(db, owner, short);
   if (!item) return answer(S.already_handled);
+  // An answer or a custom button is a position in a list the card may have replaced since. Without a revision (drawn before buttons had one) an answer proves nothing, a custom button only on a card that never changed.
+  const known = rev ? rev === cardRev(item) : !/^(?:a[0-2]|c[1-3])$/.test(action) || (action[0] === 'c' && await neverChanged(db, item));
+  if (!known) {
+    const text = await answer(['done', 'dropped', 'expired'].includes(item.state) ? S.tap_closed : S.tap_outdated);
+    await reconcile(db, tg, owner, now, tz, sleep);   // an open card gets its current text and buttons
+    return text;
+  }
   const who = { userId: owner, name: q.name ?? 'owner' };
   const sy = /^sy_([0-9a-f]{12})$/.exec(action);
   if (action === 'send_draft' || action === 'sn' || action === 'fix_draft' || sy) {   // send on confirm: only on a card that carries a draft; not in the item's action list on purpose

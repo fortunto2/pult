@@ -6,7 +6,7 @@ import { EFFORT_MS, UNDO_MS, settle, undone } from './fsm.ts';
 import { firstFreeDay } from './protected.ts';
 import { keyboard } from './render.ts';
 import { metaOf } from './roll.ts';
-import { applySettle, lastLog, setUi } from './store.ts';
+import { applySettle, getItem, lastLog, setUi } from './store.ts';
 import { S, t } from './strings.ts';
 import { parts } from './tz.ts';
 import { cards } from './cardconfig.ts';
@@ -55,22 +55,23 @@ export async function grammarTap(e: TapEnv, item: Item, action: string): Promise
     const st = settle(item, to, now, by, note);
     return st && await applySettle(db, item, st, ui(extra)) ? true : false;
   };
+  const lost = async () => { const cur = await getItem(db, item.user_id, item.id); return cur && fresh(cur) ? { toast: S.tap_outdated, changed: true } : stale; };   // the write found another card: closed meanwhile, or its content changed
   if (action === 'done') {
     const ok = await close('done', 'done', costUnknown(item) ? { ui_effort: now + EFFORT_MS } : {});
-    return ok ? { toast: S.tap_done, changed: true } : stale;
+    return ok ? { toast: S.tap_done, changed: true } : lost();
   }
   const ans = /^a([0-2])$/.exec(action);
-  if (ans) {   // a closed question: the answer is the item's result
+  if (ans) {   // a closed question: the answer is the item's result. The caller has matched the button's revision to `item`; the write checks it again
     const a = metaOf(item).answers?.[Number(ans[1])];
     if (!a) return stale;
     const ok = await close('done', `answer:${a.value}`, { answer: a.value, answer_label: a.label });
-    return ok ? { toast: a.label, changed: true } : stale;
+    return ok ? { toast: a.label, changed: true } : lost();
   }
   const why = DROP_REASONS.find(r => r[0] === action);
   if (why) {
     const reason = why[2] === 'mute' && !mutable(item) ? 'plain' : why[2];   // ids the deployment marks unmutable are never muted
     const ok = await close('dropped', `drop:${reason}`, { drop_reason: reason });
-    return ok ? { toast: reason === 'mute' ? S.tap_muted : why[2] === 'mute' ? S.tap_removed_unmutable : S.tap_removed, changed: true } : stale;
+    return ok ? { toast: reason === 'mute' ? S.tap_muted : why[2] === 'mute' ? S.tap_removed_unmutable : S.tap_removed, changed: true } : lost();
   }
   if (SNOOZE_CODES.includes(action)) {
     const free = await firstFreeDay(db, now, tz), at = snoozeAt(action, now, tz, free);
@@ -78,7 +79,7 @@ export async function grammarTap(e: TapEnv, item: Item, action: string): Promise
     const hard = metaOf(item).hard_due;   // a snooze must not cross a hard deadline: refused, one line naming it
     if (hard && parts(at, tz).date > hard) return { toast: t('tap_deadline', { date: dd(hard) }), changed: false };
     const st = settle(item, 'snoozed', now, by, `snooze:${action}`, at);
-    return st && await applySettle(db, item, st, ui()) ? { toast: S.tap_snoozed, changed: true } : stale;
+    return st && await applySettle(db, item, st, ui()) ? { toast: S.tap_snoozed, changed: true } : lost();
   }
   return null;
 }

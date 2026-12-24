@@ -1,6 +1,7 @@
 // D1 around fsm.ts. Every transition is one conditional UPDATE (compare-and-set on the old state) plus its log row in one batch:
 // zero rows matched means somebody else got there first, and nothing is logged.
 import type { Incoming, Item, LogRow, State } from './contract.ts';
+import { cardRev } from './grammar.ts';
 import { sweepItem, transition, unwork, upsert, work, type UpsertResult } from './fsm.ts';
 
 type Row = Record<string, unknown>;
@@ -199,6 +200,12 @@ export async function itemLog(db: D1Database, userId: number, id: string): Promi
   return (await db.prepare('SELECT at, from_state, to_state, by, note FROM item_log WHERE user_id = ? AND item_id = ? ORDER BY n').bind(userId, id).all<Record<string, unknown>>()).results;
 }
 
+/** The card's content was written once and never replaced, by its log: a custom button drawn before buttons carried a revision can only mean what the store holds. */
+export async function neverChanged(db: D1Database, item: Item): Promise<boolean> {
+  const r = await db.prepare("SELECT SUM(note = 'insert') AS born, SUM(note = 'content changed' OR note LIKE 'reopened: %') AS changed FROM item_log WHERE user_id = ? AND item_id = ?").bind(item.user_id, item.id).first<{ born: number; changed: number }>();
+  return r?.born === 1 && r.changed === 0;
+}
+
 /** Cards waiting behind the "More (K)" button. */
 export async function heldCount(db: D1Database, userId: number): Promise<number> {
   const r = await db.prepare("SELECT COUNT(*) AS n FROM items WHERE user_id = ? AND held = 1 AND state IN ('new','shown')").bind(userId).first<{ n: number }>();
@@ -257,11 +264,14 @@ export async function setUrgency(db: D1Database, item: Item, urgency: string, no
 
 
 // --- the button grammar: direct transitions, payload flags for the collapsed line ---
+/** Null when the card moved on: another state, or not the question `item` was read with (its revision). The UPDATE itself is conditional on the exact content that was compared. */
 export async function applySettle(db: D1Database, item: Item, t: { item: Item; log: LogRow }, ui: Record<string, unknown> = {}): Promise<Item | null> {
-  const payload = { ...((item.payload ?? {}) as Record<string, unknown>), ...ui };
+  const cur = await db.prepare('SELECT hash, payload FROM items WHERE user_id = ? AND id = ?').bind(item.user_id, item.id).first<{ hash: string; payload: string | null }>();
+  if (!cur || cardRev({ ...item, hash: cur.hash, payload: cur.payload ? JSON.parse(cur.payload) : null }) !== cardRev(item)) return null;
+  const payload = { ...((cur.payload ? JSON.parse(cur.payload) : {}) as Record<string, unknown>), ...ui };
   const res = await db.batch([
-    db.prepare('UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL, payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = ?')
-      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, JSON.stringify(payload), item.user_id, item.id, item.state),
+    db.prepare('UPDATE items SET state = ?, snooze_until = ?, closed_at = ?, working = NULL, payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = ? AND hash = ? AND payload IS ?')
+      .bind(t.item.state, t.item.snooze_until, t.item.closed_at, JSON.stringify(payload), item.user_id, item.id, item.state, cur.hash, cur.payload),
     logStmt(db, t.log),
   ]);
   return res[0].meta.changes ? { ...t.item, payload } : null;

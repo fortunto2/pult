@@ -28,6 +28,7 @@ export const DEFAULTS = {
   not_allowed: 'not allowed', already_handled: 'already handled', already_running: 'already running', cancelled: 'cancelled',
   tap_closed: 'already closed', tap_why: 'why?', tap_which_day: 'which day?', tap_how_long: 'for how long?', tap_too_late: 'too late to undo', tap_restored: 'restored',
   tap_noted: 'noted', tap_done: 'done', tap_muted: 'will not show this kind again', tap_removed_unmutable: 'removed, this kind is never muted', tap_removed: 'removed',
+  tap_outdated: 'these buttons are out of date, look at the updated card',
   tap_time_passed: 'that time has passed', tap_deadline: 'Deadline {date}: cannot go later', tap_snoozed: 'snoozed',
   toast_ack: 'acknowledged', toast_done: 'done', toast_drop: 'dropped', toast_snooze_1h: 'back in 1 hour', toast_snooze_tomorrow: 'back tomorrow', toast_snooze_3d: 'back in 3 days',
   unknown_button: 'unknown button', queue_off_send: 'the queue is off, sending is unavailable', queue_off_reply: 'the queue is off, no draft can be written',
