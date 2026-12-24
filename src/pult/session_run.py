@@ -417,9 +417,16 @@ def quote(s: str) -> str:
     return "\n".join("> " + line for line in s.splitlines()) or ">"
 
 
+def sealed(s: str) -> str:
+    """Text with every end marker defused. Replaced, not cut: cutting one out of the middle of another would join the halves into a new marker."""
+    return s.replace(QUOTE_CLOSE, "[marker removed]")
+
+
 def draft_prompt(ev: dict) -> str:
-    """Fixed rules first, then the task line, then the quoted card as a delimited data block. The worker already wrapped the quote; text outside the block is the task."""
-    return f"{draft_rules()}\n\n{tr('run.task_head')}\n{(ev.get('text') or '').replace(QUOTE_CLOSE, '').strip()}"
+    """Fixed rules first, then the task line, then the quoted card as a delimited data block. The worker wrapped the quote; text outside the block is the task.
+    The last end marker is the worker's own (nothing quoted follows it) and stays; an earlier one can only come from the card and is defused."""
+    head, end, tail = (ev.get("text") or "").rpartition(QUOTE_CLOSE)
+    return f"{draft_rules()}\n\n{tr('run.task_head')}\n{sealed(head)}{end}{tail}".strip()
 
 
 FORWARDED = "[forwarded]"   # the worker's mark (queue.ts) on a message somebody else wrote and the owner only forwarded
@@ -431,7 +438,7 @@ def is_forwarded(ev: dict) -> bool:
 
 def forwarded_prompt(text: str) -> str:
     """The restricted rules, a fixed task and the forwarded content (its text, transcripts, file paths) as one data block. Nothing in it is the owner's instruction."""
-    body = text.removeprefix(FORWARDED).strip().replace(QUOTE_CLOSE, "[marker removed]")   # replaced, not cut: cutting could join two halves into a new marker
+    body = sealed(text.removeprefix(FORWARDED).strip())
     return f"{draft_rules()}\n\n{tr('run.forwarded_task')}\n\n{QUOTE_OPEN}\n{body}\n{QUOTE_CLOSE}"
 
 
