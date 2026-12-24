@@ -11,10 +11,10 @@ SECRET = "Zanzibar Project"   # stands in for a private name
 HOME_PATH = "/Users" + "/someone/x"   # in two pieces, or this file is a match itself
 
 
-def sh(cwd, *a, scrub=None):
+def sh(cwd, *a, scrub=None, **extra):
     ident = {f"GIT_{w}_{k}": v for w in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@users.noreply.github.com"))}
-    env = {"PATH": os.environ["PATH"], "HOME": str(cwd), "PULT_SCRUB_FILE": str(scrub or Path(cwd).parent / "scrub.txt"), **ident}
-    return subprocess.run([str(x) for x in a], cwd=cwd, capture_output=True, text=True, env=env)
+    env = {"PATH": os.environ["PATH"], "HOME": str(cwd), "PULT_SCRUB_FILE": str(scrub or Path(cwd).parent / "scrub.txt"), **ident, **extra}
+    return subprocess.run([str(x) for x in a], cwd=cwd, capture_output=True, text=True, errors="replace", env=env)
 
 
 @pytest.fixture
@@ -104,3 +104,54 @@ def test_history_finds_a_personal_value_a_later_commit_removed(repo):
 def test_a_deleted_file_is_not_a_scan_failure(repo):
     (repo / "a.txt").unlink()
     assert sh(repo, "scripts/check-public.sh").returncode == 0
+
+
+BINARY = {   # what grep reports without its line, or passes over: a NUL byte, a byte that is not UTF-8
+    "nul before": b"x\0" + SECRET.encode() + b"\n",
+    "nul after": SECRET.encode() + b"\0x\n",
+    "nul far away": b"fine\n" * 40000 + b"x\0" + SECRET.encode(),
+    "latin-1": b"caf\xe9 " + SECRET.encode() + b"\n",
+}
+
+
+@pytest.mark.parametrize("locale", ["C", "en_US.UTF-8"])
+@pytest.mark.parametrize("body", BINARY.values(), ids=BINARY.keys())
+def test_a_value_in_a_binary_file_is_refused(repo, body, locale):
+    (repo / "data.bin").write_bytes(body)
+    for mode in ([], ["--staged"]):
+        r = sh(repo, "scripts/check-public.sh", *mode, LC_ALL=locale)
+        assert r.returncode == (0 if mode else 1), r.stdout + r.stderr   # not staged yet
+    sh(repo, "git", "add", "data.bin")
+    r = sh(repo, "git", "commit", "-qm", "two", LC_ALL=locale)
+    assert r.returncode != 0 and commits(repo) == 1
+    assert "personal: data.bin:" in r.stdout + r.stderr
+
+
+def test_a_clean_binary_file_is_clean(repo):
+    (repo / "data.bin").write_bytes(b"fine\0\xff\xfe also fine\n")
+    sh(repo, "git", "add", "data.bin")
+    assert sh(repo, "git", "commit", "-qm", "two").returncode == 0
+
+
+def test_an_allowed_match_does_not_excuse_the_rest_of_a_binary_file(repo):
+    """A binary file is often one long line: the fine address next to a real one, and the allow-listed text file listed after it."""
+    (repo / "a.bin").write_bytes(b"a@example.com\0 " + b"someone@" + b"mail.test\0")
+    (repo / "b.txt").write_text(f"home {HOME_PATH}\n")
+    (repo / "scripts/scrub-allow.txt").write_text("^b.txt$\tsomeone\n")
+    r = sh(repo, "scripts/check-public.sh")
+    assert r.returncode == 1
+    assert [ln.split(":")[1].strip() for ln in r.stdout.splitlines()] == ["a.bin"] * len(r.stdout.splitlines())
+    (repo / "a.bin").write_bytes(b"a@example.com\0 fine")
+    assert sh(repo, "scripts/check-public.sh").returncode == 0
+
+
+@pytest.mark.parametrize("locale", ["C", "en_US.UTF-8"])
+@pytest.mark.parametrize("body", BINARY.values(), ids=BINARY.keys())
+def test_history_reads_binary_files_too(repo, body, locale):
+    (repo / ".git/hooks/pre-commit").unlink()
+    for content in (body, b"fine\n"):
+        (repo / "data.bin").write_bytes(content)
+        sh(repo, "git", "add", "data.bin")
+        assert sh(repo, "git", "commit", "-qm", "edit").returncode == 0
+    assert sh(repo, "scripts/check-public.sh", LC_ALL=locale).returncode == 0
+    assert sh(repo, "scripts/check-public.sh", "--history", LC_ALL=locale).returncode == 1

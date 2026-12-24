@@ -4,6 +4,7 @@
 #   2. your own patterns from a LOCAL file outside the repo: ${PULT_SCRUB_FILE:-~/.config/pult/scrub-patterns.txt}, one extended regex per line, # comments.
 # The personal list never enters the repo. A missing file is a warning, not a failure, so a fresh clone and CI still pass on the generic rules.
 # Known-fine matches go in scripts/scrub-allow.txt as `path-regex<TAB>content-regex` lines (each with a reason in a # comment above it).
+# The content is the matching line; in a binary file, only the match itself.
 #   scripts/check-public.sh            working tree (tracked and new, not ignored)
 #   scripts/check-public.sh --staged   the index: exactly what `git commit` would record (the pre-commit hook), scrub-allow.txt included
 #   scripts/check-public.sh --history  also every commit message, author line and diff
@@ -55,7 +56,11 @@ else
   git ls-files -co --exclude-standard -z > "$TMP/entries" || fail "cannot list the files"
   while IFS= read -r -d '' f; do [ -f "$f" ] && printf '%s\0' "$f"; done < "$TMP/entries" > "$TMP/names"   # tracked but deleted here: nothing to read
 fi
-while IFS= read -r -d '' f; do [[ $f =~ $SKIP ]] || printf '%s\0' "$f"; done < "$TMP/names" > "$TMP/files"
+# What is not plain UTF-8 text (a NUL, a stray byte) goes to $TMP/binary: grep names such a file without its line, or passes over the line without a word.
+while IFS= read -r -d '' f; do
+  [[ $f =~ $SKIP ]] && continue
+  if iconv -f UTF-8 -t UTF-8 "$ROOT/$f" 2>/dev/null | LC_ALL=C tr -d '\0' | cmp -s - "$ROOT/$f"; then printf '%s\0' "$f"; else printf '%s\0' "$f" >&3; fi
+done < "$TMP/names" > "$TMP/files" 3> "$TMP/binary"
 
 allowed() {  # $1 path, $2 matching line
   [ -f "$ROOT/scripts/scrub-allow.txt" ] || return 1
@@ -68,10 +73,15 @@ allowed() {  # $1 path, $2 matching line
 }
 
 bad=0
+hits() {  # $1 file list, $2 regex, $3 extra grep flags: path NUL line:text
+  # grep's 1 is "no match"; anything above it means a file or the pattern could not be read, and an unread file is not a clean one
+  (cd "$ROOT" && xargs -0 bash -c 'grep -a --null -Hn"$1"E -e "$2" -- "${@:3}"; [ $? -le 1 ]' grep "$3" "$2") < "$1"
+}
 scan() {  # $1 label, $2 regex, $3 extra grep flags
   local path text
-  # grep's 1 is "no match"; anything above it means a file or the pattern could not be read, and an unread file is not a clean one
-  (cd "$ROOT" && xargs -0 bash -c 'grep --null -Hn"$1"E -e "$2" -- "${@:3}"; [ $? -le 1 ]' grep "${3:-}" "$2") < "$TMP/files" > "$TMP/hits" || fail "the $1 scan failed"
+  # A binary "line" can be the whole file, so there each match is judged alone (-o). The second pass, by bytes, reads past what is not UTF-8;
+  # the first one is what ignores the case of a non-English name.
+  { hits "$TMP/files" "$2" "${3:-}" && hits "$TMP/binary" "$2" "o${3:-}" && LC_ALL=C hits "$TMP/binary" "$2" "o${3:-}"; } > "$TMP/hits" || fail "the $1 scan failed"
   while IFS= read -r -d '' path && IFS= read -r text; do
     if [ "$1" = generic ] && printf '%s' "$text" | grep -qiE -- "$ALLOW_EMAIL" && ! printf '%s' "$text" | grep -qE -- '[0-9]{8,}|workers\.dev|sk-|ghp_|AKIA|/Users/|/home/'; then continue; fi
     allowed "$path" "${text#*:}" && continue
@@ -95,11 +105,13 @@ done
 # Every message and author line, then every patch: a value that a later commit removed is still public in the earlier one.
 if [ "$HISTORY" = 1 ]; then
   { git log --all --format='commit %h %an <%ae>%n%B' &&
-    git log --all -p --format= -- . ':!uv.lock' ':!worker/package-lock.json' ':!scripts/check-public.sh' ':!scripts/scrub-allow.txt'; } > "$TMP/log" || fail "cannot read the history"
-  LC_ALL=C sed 's/^[+ -]//' "$TMP/log" | grep -avE -- "$KNOWN_AUTHOR_SLIPS" > "$TMP/history"
+    git log --all -p --text --format= -- . ':!*.png' ':!*.jpg' ':!*.ico' ':!*.woff' ':!*.woff2' ':!uv.lock' ':!worker/package-lock.json' ':!scripts/check-public.sh' ':!scripts/scrub-allow.txt'; } > "$TMP/log" || fail "cannot read the history"
+  LC_ALL=C tr '\0' '\n' < "$TMP/log" | LC_ALL=C sed 's/^[+ -]//' | LC_ALL=C grep -avE -- "$KNOWN_AUTHOR_SLIPS" > "$TMP/history"
 fi
 in_history() {  # $1 regex, $2 extra grep flags: the matching history lines
-  grep -a"${2:-}"E -e "$1" "$TMP/history" > "$TMP/hits"; [ $? -le 1 ] || fail "the history scan failed"
+  grep -a"${2:-}"E -e "$1" "$TMP/history" > "$TMP/raw"; [ $? -le 1 ] || fail "the history scan failed"
+  LC_ALL=C grep -a"${2:-}"E -e "$1" "$TMP/history" >> "$TMP/raw"; [ $? -le 1 ] || fail "the history scan failed"   # by bytes, as in scan
+  LC_ALL=C sort -u "$TMP/raw" > "$TMP/hits"
 }
 
 if [ -f "$SCRUB_FILE" ]; then
@@ -108,7 +120,7 @@ if [ -f "$SCRUB_FILE" ]; then
     scan personal "$re" i
     if [ "$HISTORY" = 1 ]; then
       in_history "$re" ni
-      hist="$(head -3 "$TMP/hits" | cut -c1-200)"
+      hist="$(head -3 "$TMP/hits" | LC_ALL=C cut -c1-200)"
       [ -n "$hist" ] && { printf 'personal (history): %s\n' "$hist"; bad=1; }
     fi
   done < "$SCRUB_FILE"
@@ -119,7 +131,7 @@ fi
 if [ "$HISTORY" = 1 ]; then
   for re in "${GENERIC[@]}"; do
     in_history "$re"
-    hist="$(grep -avE "$ALLOW_EMAIL" "$TMP/hits" | grep -avE "$HISTORY_FINE" | head -3 | cut -c1-200)"
+    hist="$(LC_ALL=C grep -avE "$ALLOW_EMAIL" "$TMP/hits" | LC_ALL=C grep -avE "$HISTORY_FINE" | head -3 | LC_ALL=C cut -c1-200)"
     [ -n "$hist" ] && { printf 'generic (history, %s): %s\n' "$re" "$hist"; bad=1; }
   done
 fi
