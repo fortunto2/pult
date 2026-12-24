@@ -2,20 +2,20 @@
 // Every tap edits the card to one result line (the next reconcile) and removes the buttons; undo lives for a minute; no new chat message confirms anything.
 import type { Item } from './contract.ts';
 import { DROP_REASONS, EFFORT, SNOOZE_CODES, costUnknown, snoozeAt } from './grammar.ts';
-import { EFFORT_MS, UNDO_MS, settle, undone } from './fsm.ts';
+import { EFFORT_MS, pastDeadline, UNDO_MS, settle, undone } from './fsm.ts';
 import { firstFreeDay } from './protected.ts';
 import { keyboard } from './render.ts';
 import { metaOf } from './roll.ts';
 import { applySettle, getItem, lastLog, setUi } from './store.ts';
 import { S, t } from './strings.ts';
-import { parts } from './tz.ts';
 import { cards } from './cardconfig.ts';
 import type { Tg } from './tg.ts';
 
 const CODES = new Set(['dm', 'pk', 'pl', 'un', 'done', ...DROP_REASONS.map(r => r[0]), ...SNOOZE_CODES, ...EFFORT.map(e => e[0]), 'a0', 'a1', 'a2']);
 export const isGrammarTap = (a: string) => CODES.has(a);
 
-const dd = (d: string) => `${d.slice(8, 10)}.${d.slice(5, 7)}`;
+/** The toast of a snooze refused by a hard deadline. */
+export const deadlineToast = (d: string) => t('tap_deadline', { date: `${d.slice(8, 10)}.${d.slice(5, 7)}` });
 const fresh = (item: Item) => ['new', 'shown'].includes(item.state) || item.working !== null;
 
 export interface TapEnv { db: D1Database; tg: Tg; chatId: number; now: number; tz: string; by: string }
@@ -76,9 +76,9 @@ export async function grammarTap(e: TapEnv, item: Item, action: string): Promise
   if (SNOOZE_CODES.includes(action)) {
     const free = await firstFreeDay(db, now, tz), at = snoozeAt(action, now, tz, free);
     if (at === null) return { toast: S.tap_time_passed, changed: false };
-    const hard = metaOf(item).hard_due;   // a snooze must not cross a hard deadline: refused, one line naming it
-    if (hard && parts(at, tz).date > hard) return { toast: t('tap_deadline', { date: dd(hard) }), changed: false };
-    const st = settle(item, 'snoozed', now, by, `snooze:${action}`, at);
+    const hard = pastDeadline(item, at, tz);   // refused, one line naming it
+    if (hard) return { toast: deadlineToast(hard), changed: false };
+    const st = settle(item, 'snoozed', now, by, `snooze:${action}`, at, tz);
     return st && await applySettle(db, item, st, ui()) ? { toast: S.tap_snoozed, changed: true } : lost();
   }
   return null;

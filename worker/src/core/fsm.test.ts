@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Incoming, Item } from './contract.ts';
-import { sweepItem, tomorrowMorning, transition, unwork, upsert, work } from './fsm.ts';
+import { deadlineOf, settle, sweepItem, tomorrowMorning, transition, unwork, upsert, work } from './fsm.ts';
 
 const H = 3600e3;
 const inc = (o: Partial<Incoming> = {}): Incoming => ({ id: 'a', kind: 'decision', urgency: 'today', title: 'T', body: '', actions: ['done', 'drop', 'snooze_1h', 'snooze_tomorrow'], payload: null, source: null, expires_at: null, origin_user: null, hash: 'h1', short: 's', loud: false, custom: [], ...o });
@@ -63,4 +63,22 @@ test('work parks the card as "working" and unwork brings it back; repeating the 
   assert.equal(work(w.item, 'draft a reply', 11, 'user:1', 'button c1', true), null);
   assert.equal(unwork(w.item, 12, 'job')?.item.state, 'new');
   assert.equal(work({ ...live(), state: 'done' }, 'x', 1, 'u', 'reply'), null);
+});
+
+test('"tomorrow" is 08:00 whatever the minute it is asked at, in any zone and over a clock change', () => {
+  for (const [at, tz, want] of [['2026-01-05T21:07:31Z', 'UTC', '2026-01-06T08:00'], ['2026-01-05T20:03:00Z', 'Asia/Kathmandu', '2026-01-07T02:15'], ['2026-03-28T20:11:00Z', 'Europe/Berlin', '2026-03-29T06:00']])
+    assert.equal(new Date(tomorrowMorning(Date.parse(at), tz)).toISOString().slice(0, 16), want, `${at} ${tz}`);
+});
+
+test('no snooze crosses a hard deadline: the day itself is allowed, the next one is not, in the owner\'s zone', () => {
+  const it = live({ actions: ['done', 'snooze_1h', 'snooze_tomorrow', 'snooze_3d'], payload: { meta: { hard_due: '2026-01-06' } } }), now = Date.parse('2026-01-05T12:07:00Z');
+  assert.equal(transition(it, 'snooze_tomorrow', now, 'u')?.item.state, 'snoozed');
+  assert.equal(transition(it, 'snooze_3d', now, 'u'), null);
+  assert.equal(deadlineOf(it, 'snooze_3d', now, 'UTC'), '2026-01-06');
+  assert.equal(deadlineOf({ ...it, state: 'done' }, 'snooze_3d', now, 'UTC'), null, 'a closed card is refused for being closed');
+  const late = Date.parse('2026-01-06T20:30:00Z');
+  assert.equal(transition(it, 'snooze_1h', late, 'u')?.item.state, 'snoozed');
+  assert.equal(transition(it, 'snooze_1h', late, 'u', 'Europe/Moscow'), null);
+  assert.equal(settle(it, 'snoozed', now, 'u', 'snooze:d2', now + 48 * H), null);
+  assert.equal(transition(it, 'done', late + 48 * H, 'u')?.item.state, 'done');
 });

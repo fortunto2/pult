@@ -10,6 +10,8 @@ import { listSessions } from '../sessions.ts';
 import { getSetting, pausedUntil } from '../settings.ts';
 import { applyAction, getByShort, listItems } from '../store.ts';
 import { S } from '../strings.ts';
+import { deadlineOf } from '../fsm.ts';
+import { deadlineToast } from '../taps.ts';
 import { validateInitData, type InitResult } from './initdata.ts';
 
 const json = (b: unknown, status = 200) => Response.json(b, { status, headers: { 'cache-control': 'no-store' } });
@@ -74,7 +76,7 @@ export async function appRoute<X>(req: Request, u: URL, ctx: AppCtx<X>, exts: Ex
     if (b.rev !== undefined && b.rev !== cardRev(item)) return json({ error: S.tap_outdated }, 409);   // the page showed an earlier version; a page that sends no rev names its action, not a position
     if (!ACTIONS[b.action] || !item.actions.includes(b.action)) return json({ error: 'not allowed' }, 400);
     const next = await applyAction(db, item, b.action, ctx.now, `app:${ctx.owner}`, ctx.tz);
-    if (!next) return json({ error: 'already handled' }, 409);
+    if (!next) { const hard = deadlineOf(item, b.action, ctx.now, ctx.tz); return json({ error: hard ? deadlineToast(hard) : 'already handled' }, 409); }
     await reconcile(db, ctx.tg, ctx.owner, ctx.now, ctx.tz).catch(() => undefined);   // the chat message collapses like after a button press
     return json({ ok: true, state: next.state });
   }

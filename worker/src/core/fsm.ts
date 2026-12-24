@@ -1,5 +1,7 @@
 // Pure state machine for items. No I/O: store.ts applies what these return.
 import { ACTIONS, OPEN_STATES, WORK_HOURS, type Incoming, type Item, type LogRow, type State, type Urgency } from './contract.ts';
+import { metaOf } from './roll.ts';
+import { localToInstant, parts } from './tz.ts';
 
 const H = 3600e3;
 export const DEFAULT_TTL: Record<Urgency, number> = { now: 24 * H, today: 36 * H, week: 7 * 24 * H };
@@ -43,24 +45,24 @@ export function upsert(existing: Item | null, inc: Incoming, userId: number, now
 
 /** Next 08:00 local after now + 8 h (so "tomorrow" never means "in twenty minutes"). */
 export function tomorrowMorning(now: number, tz: string): number {
-  const fmt = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false });
-  for (let t = now + 8 * H; t < now + 40 * H; t += 15 * 60e3) {
-    if (fmt.format(new Date(t)) === '08:00') return t;
-  }
-  return now + 24 * H;
+  const from = now + 8 * H, date = parts(from, tz).date, at = localToInstant(date, '08:00', tz);
+  return at >= from ? at : localToInstant(new Date(Date.parse(`${date}T12:00:00Z`) + 24 * H).toISOString().slice(0, 10), '08:00', tz);
 }
 
-/** One state action. Returns null when it changes nothing (double press, wrong state, action not in the item's list). */
+/** The card's hard deadline when waking at `at` would be after that day, else null. Every snooze asks this: transition() and settle() refuse one that crosses it. */
+export const pastDeadline = (item: Item, at: number, tz: string): string | null => { const hard = metaOf(item).hard_due; return hard && parts(at, tz).date > hard ? hard : null; };
+const movable = (item: Item) => item.state === 'new' || item.state === 'shown' || isWorking(item);
+const wakeAt = (action: string, now: number, tz: string): number | null => { const s = ACTIONS[action]?.snooze; return !s ? null : s === '1h' ? now + H : s === '3d' ? now + 72 * H : tomorrowMorning(now, tz); };
+/** Why transition() refused a snooze of an open card: the deadline it would cross, or null when the reason is another one. */
+export const deadlineOf = (item: Item, action: string, now: number, tz: string): string | null => { const at = wakeAt(action, now, tz); return at !== null && movable(item) ? pastDeadline(item, at, tz) : null; };
+
+/** One state action. Returns null when it changes nothing (double press, wrong state, action not in the item's list) or snoozes past a hard deadline (deadlineOf names it). */
 export function transition(item: Item, action: string, now: number, by: string, tz = 'UTC'): { item: Item; log: LogRow } | null {
   const def = ACTIONS[action];
   if (!def || def.tier !== 'state' || !item.actions.includes(action)) return null;
-  if (item.state !== 'new' && item.state !== 'shown' && !isWorking(item)) return null;
-  let to: State = 'done', snooze: number | null = null;
-  if (action === 'drop') to = 'dropped';
-  else if (def.snooze) {
-    to = 'snoozed';
-    snooze = def.snooze === '1h' ? now + H : def.snooze === '3d' ? now + 72 * H : tomorrowMorning(now, tz);
-  }
+  if (!movable(item)) return null;
+  const snooze = wakeAt(action, now, tz), to: State = action === 'drop' ? 'dropped' : snooze !== null ? 'snoozed' : 'done';
+  if (snooze !== null && pastDeadline(item, snooze, tz)) return null;
   const next: Item = { ...item, state: to, snooze_until: snooze, closed_at: to === 'snoozed' ? null : now, working: null };
   return { item: next, log: log(item, now, item.state, to, by, action) };
 }
@@ -108,8 +110,8 @@ function carryDraft(old: unknown, inc: unknown): unknown {
 export const UNDO_MS = 60e3, EFFORT_MS = 120e3;
 
 /** Close or snooze a card by a tap of the new grammar. `note` is what the log (and the weekly mirror) reads: `drop:stale`, `answer:0`, `snooze:tomorrow`. */
-export function settle(item: Item, to: 'done' | 'dropped' | 'snoozed', now: number, by: string, note: string, until: number | null = null): { item: Item; log: LogRow } | null {
-  if (item.state !== 'new' && item.state !== 'shown' && !isWorking(item)) return null;
+export function settle(item: Item, to: 'done' | 'dropped' | 'snoozed', now: number, by: string, note: string, until: number | null = null, tz = 'UTC'): { item: Item; log: LogRow } | null {
+  if (!movable(item) || (to === 'snoozed' && until !== null && pastDeadline(item, until, tz))) return null;
   return { item: { ...item, state: to, snooze_until: to === 'snoozed' ? until : null, closed_at: to === 'snoozed' ? null : now, working: null }, log: log(item, now, item.state, to, by, note) };
 }
 

@@ -70,6 +70,16 @@ test('a press from a page that shows an earlier version of the card is refused; 
   assert.equal((await press()).status, 200, 'the action has a name, not a position');
 });
 
+test('a snooze past the hard deadline is refused with the date', async () => {
+  const e = env(), today = new Date().toISOString().slice(0, 10);
+  await app.fetch(new Request('https://w.test/items', { method: 'POST', headers: { Authorization: 'Bearer k' }, body: JSON.stringify({ id: 'c1', title: 'Pay the invoice', payload: { meta: { hard_due: today } } }) }), e);
+  await e.DB.prepare("INSERT INTO settings (key, value, at) VALUES ('app:write', '1', 1)").run();
+  const short = ((await (await call(e, 'overview')).json()) as any).cards[0].short;
+  const r = await call(e, 'action', { method: 'POST', body: { short, action: 'snooze_3d' } });
+  assert.equal(r.status, 409);
+  assert.match(((await r.json()) as any).error, new RegExp(`Deadline ${today.slice(8)}\\.${today.slice(5, 7)}`));
+});
+
 test('the page is served without a key and carries no inline script', async () => {
   const html = await appAsset('/app/')!.text();
   assert.match(html, /telegram-web-app\.js/);

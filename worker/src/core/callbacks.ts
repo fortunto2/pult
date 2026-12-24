@@ -7,7 +7,8 @@ import { cardRev } from './grammar.ts';
 import { canReply, keyboard, renderKey, sendable, REVEAL, STALE, SNOOZE_BACK, SNOOZE_MENU } from './render.ts';
 import { reconcile } from './reconcile.ts';
 import { firstFreeDay } from './protected.ts';
-import { grammarTap, isGrammarTap } from './taps.ts';
+import { deadlineToast, grammarTap, isGrammarTap } from './taps.ts';
+import { deadlineOf } from './fsm.ts';
 import { buttonEvent, replyDraftEvent, type ItemEvent } from './replies.ts';
 import { applyAction, applyUnwork, getByShort, neverChanged, revealHeld, unfoldStale } from './store.ts';
 import { S, t } from './strings.ts';
@@ -107,7 +108,7 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
     return answer(toast ?? S.not_allowed);
   }
   const next = await applyAction(db, item, action, now, `user:${owner}`, tz);
-  if (!next) return answer(S.already_handled);
+  if (!next) { const hard = deadlineOf(item, action, now, tz); return answer(hard ? deadlineToast(hard) : S.already_handled); }
   const text = await answer(S[TOAST[action]] ?? S.toast_done);
   await reconcile(db, tg, owner, now, tz, sleep);
   return text;

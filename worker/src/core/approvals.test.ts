@@ -229,3 +229,14 @@ test('core:0005 on a database with sends: rows and ids stay, and one queued befo
   await done(r, id, { state: 'sent' });
   assert.equal((await r.get('gmail:1')).state, 'done');
 });
+
+test('format v1:<short>:snooze_tomorrow, on /open and on old cards: refused past the deadline with the date, accepted before it', async () => {
+  const r = await setup();
+  const bill = (id: string, hard_due: string) => ({ id, title: 'Pay the invoice', payload: { meta: { hard_due } } });
+  await r.post(bill('bill:1', '2026-11-19'));
+  await r.post(bill('bill:2', '2026-11-20'));
+  assert.match(String(await r.press(`v1:${(await r.get('bill:1')).short}:snooze_tomorrow`)), /Deadline 19\.11/);
+  assert.equal((await r.get('bill:1')).state, 'shown');
+  assert.equal(await r.press(`v1:${(await r.get('bill:2')).short}:snooze_tomorrow`), 'back tomorrow');
+  assert.equal((await r.get('bill:2')).snooze_until, Date.UTC(2026, 10, 20, 8, 0));
+});
