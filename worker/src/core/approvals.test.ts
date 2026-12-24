@@ -6,6 +6,7 @@ import { handleCallback } from './callbacks.ts';
 import { resetCards } from './cardconfig.ts';
 import { draftRoute } from './drafts-api.ts';
 import type { Env } from './env.ts';
+import { hourly } from './hourly.ts';
 import { CORE_MIGRATIONS, migrate } from './migrations.ts';
 import type { ItemEvent } from './replies.ts';
 import { setProtected } from './protected.ts';
@@ -299,6 +300,29 @@ test('a send that ends after the card got another draft leaves that draft open, 
   assert.equal(await confirm(r, T0 + 4 * MIN), 'sending');
   await done(r, queued(r), { state: 'sent' }, T0 + 5 * MIN);
   assert.equal((await r.get('gmail:1')).state, 'done');
+});
+
+for (const [how, recover] of [
+  ['the runner reports it again', (r: Rig, row: number, now: number) => done(r, row, { state: 'failed', reason: 'reported twice' }, now)],
+  ['the hourly tick finds it', (r: Rig, _row: number, now: number) => hourly(r.env, r.tg, TZ, now)],
+] as const) test(`a mail that went out, recorded by a worker that stopped before closing the card: ${how}`, async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail());
+  await confirm(r);
+  const row = queued(r), batch = r.db.batch;
+  r.db.batch = (async () => { throw new Error('D1 is busy'); }) as never;
+  await assert.rejects(done(r, row, { state: 'sent' }));   // at 09:02
+  r.db.batch = batch;
+  assert.deepEqual([(await r.get('gmail:1')).state, r.shown()], ['shown', []], 'a card with no buttons');
+  await recover(r, row, T0 + 40 * MIN);
+  const it = await r.get('gmail:1'), log = await itemLog(r.db, OWNER, 'gmail:1');
+  assert.deepEqual([it.state, (it.payload as any).draft_state.s], ['done', 'sent']);
+  assert.match(lastText(r), /Sent 09:02 → Ann/, 'the time it went out');
+  assert.equal(log.filter(l => String(l.note).startsWith('sent ')).length, 1);
+  assert.equal((await route(r, 'GET', `/owner/draft-send/${row}`)).body.state, 'sent');
+  await recover(r, row, T0 + 50 * MIN);
+  assert.equal((await itemLog(r.db, OWNER, 'gmail:1')).length, log.length, 'a card that is closed is left alone');
 });
 
 test('a draft attached between the read and the write of a finished send is not closed with it', async () => {

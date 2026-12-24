@@ -185,34 +185,40 @@ export function relation(row: SendRow, d: DraftInfo | null): 'same' | 'newer' | 
 }
 
 /** The runner's verdict, about the draft that was approved. sent: the card collapses to "Sent HH:MM → To" and the item is settled, but a card that carries another draft by now stays open and says an earlier one went out.
- *  refused/failed: the card returns with the reason (a changed draft arrives through attachDraft first); nothing on a card that moved on to another mail. */
+ *  refused/failed: the card returns with the reason (a changed draft arrives through attachDraft first); nothing on a card that moved on to another mail.
+ *  A send on record as sent is never downgraded. A repeated report about one, whatever it says, only closes a card that still shows «Sending…» for it, with the time it went out. */
 export async function finishSend(db: D1Database, id: number, b: { state?: string; reason?: string; gmail_id?: string }, now: number, tz: string): Promise<{ ok: boolean; item?: Item }> {
   const row = await getSend(db, id);
   if (!row || !['sent', 'refused', 'failed'].includes(String(b.state))) return { ok: false };
-  if (row.state === 'sent') return { ok: true };   // never downgrade a send that happened
-  const state = String(b.state), reason = String(b.reason ?? '').slice(0, 300) || null;
-  await db.prepare('UPDATE draft_sends SET state = ?, reason = ?, gmail_id = COALESCE(?, gmail_id), updated_at = ?, sent_at = CASE WHEN ? = ? THEN ? ELSE sent_at END WHERE id = ?')
+  const known = row.state === 'sent', sentAt = known ? row.sent_at ?? now : now;
+  const state = known ? 'sent' : String(b.state), reason = known ? null : String(b.reason ?? '').slice(0, 300) || null;
+  if (known) {
+    const card = await getItem(db, row.user_id, row.item_id);
+    if (!card || phaseOf(card).s !== 'sending' || relation(row, draftOf(card)) !== 'same') return { ok: true };
+  } else await db.prepare('UPDATE draft_sends SET state = ?, reason = ?, gmail_id = COALESCE(?, gmail_id), updated_at = ?, sent_at = CASE WHEN ? = ? THEN ? ELSE sent_at END WHERE id = ?')
     .bind(state, reason, b.gmail_id ?? null, now, state, 'sent', now, id).run();
   const first = await getItem(db, row.user_id, row.item_id);
   if (!first) return { ok: true };
   const note = state === 'sent' ? `sent ${row.account}:${row.draft_id} -> ${row.to_addr}` : `${state}: ${reason ?? ''}`;
-  await db.prepare('INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) VALUES (?,?,?,?,?,?,?)').bind(first.user_id, first.id, now, first.state, first.state, 'draft', note).run();   // the history of the card keeps every verdict, also one its message no longer shows
+  // the history of the card keeps every verdict, also one its message no longer shows; a repeated report adds only what is missing
+  if (!known || !(await db.prepare('SELECT 1 AS x FROM item_log WHERE user_id = ? AND item_id = ? AND note = ?').bind(first.user_id, first.id, note).first()))
+    await db.prepare('INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) VALUES (?,?,?,?,?,?,?)').bind(first.user_id, first.id, now, first.state, first.state, 'draft', note).run();
   for (let i = 0; i < 3; i++) {   // again when a job changed the card between the read and the write
     const item = await getItem(db, row.user_id, row.item_id);
-    if (!item || await settleSend(db, item, row, state, reason, now, tz)) break;
+    if (!item || await settleSend(db, item, row, state, reason, now, tz, sentAt)) break;
   }
   return { ok: true, item: (await getItem(db, row.user_id, row.item_id)) ?? undefined };
 }
 
 /** One attempt to bring the card in line with a finished send. False: the card changed underneath, read it again. */
-async function settleSend(db: D1Database, item: Item, row: SendRow, state: string, reason: string | null, now: number, tz: string): Promise<boolean> {
+async function settleSend(db: D1Database, item: Item, row: SendRow, state: string, reason: string | null, now: number, tz: string, sentAt: number): Promise<boolean> {
   const rel = relation(row, draftOf(item)), ph = phaseOf(item), busy = ph.s === 'sending' || ph.s === 'sent';
   if (state !== 'sent') {
     if (rel === 'other' || (rel === 'newer' && (busy || ph.s === 'confirm'))) return true;
     return patch(db, item, undefined, { s: state === 'refused' ? 'refused' : 'failed', at: now, note: reason ?? '' }, now, null);
   }
   if (rel === 'same') {
-    const sent: DraftState = { s: 'sent', at: now, to: row.to_addr }, st = settle(item, 'done', now, 'draft', 'done');
+    const sent: DraftState = { s: 'sent', at: sentAt, to: row.to_addr }, st = settle(item, 'done', now, 'draft', 'done');
     if (st) return !!(await applySettle(db, item, st, { draft_state: sent }));
     await setUi(db, item, { draft_state: sent });   // closed or put off meanwhile: only its line changes
     return true;
@@ -227,7 +233,8 @@ export async function listSends(db: D1Database, limit = 30): Promise<SendRow[]> 
 }
 
 export const STALE_SEND_MS = 30 * 60e3;
-/** Hourly: a send that never reached the runner, or one it started and never recorded, goes back to the card as "failed" (never silently resent: the runner checks the draft and the sent folder first). */
+/** Hourly: a send that never reached the runner, or one it started and never recorded, goes back to the card as "failed" (never silently resent: the runner checks the draft and the sent folder first).
+ *  A send that went out while its card still says «Sending…» (the worker stopped, or lost every write, between the two) closes that card. */
 export async function expireStaleSends(db: D1Database, now: number, tz: string): Promise<number> {
   const { results } = await db.prepare("SELECT id, state FROM draft_sends WHERE state IN ('queued','sending') AND updated_at < ?").bind(now - STALE_SEND_MS).all<{ id: number; state: string }>();
   let n = 0;
@@ -235,5 +242,8 @@ export async function expireStaleSends(db: D1Database, now: number, tz: string):
     const reason = r.state === 'queued' ? S.send_stale_queued : S.send_stale_sending;
     if ((await finishSend(db, r.id, { state: 'failed', reason }, now, tz)).ok) n++;
   }
+  const { results: sent } = await db.prepare(`SELECT s.id FROM draft_sends s JOIN items i ON i.user_id = s.user_id AND i.id = s.item_id
+    WHERE s.state = 'sent' AND json_extract(i.payload, '$.draft_state.s') = 'sending'`).all<{ id: number }>();
+  for (const r of sent) if ((await finishSend(db, r.id, { state: 'sent' }, now, tz)).item) n++;
   return n;
 }
