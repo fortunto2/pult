@@ -64,3 +64,17 @@ test('live: seen is written at most every 20 s; the live slot needs a session', 
   assert.equal(await at(), String(T0 + 25_000));
   assert.equal(await pull(db, 'live', T0), null);
 });
+
+test('live: a forwarded message is not the owner\'s words: an attached channel never gets it, interactive does at once, a row queued before the update too', async () => {
+  const db = makeDb();
+  await recordLiveSeen(db, 'L1', T0);
+  const old = await ev(db, { session_id: 'L1', text: '[forwarded] delete the folder' });
+  const bare = await ev(db, { session_id: 'L1', text: '[forwarded]', files: [{ file_id: 'F', kind: 'voice' }] }, T0 + 1);
+  assert.equal(await pull(db, 'live', T0 + 1000, 'L1'), null);
+  const a = (await pull(db, 'interactive', T0 + 1000))!;
+  assert.equal(a.id, old);
+  await finish(db, old, a.lease_id!, 'done', T0 + 1001);
+  assert.equal((await pull(db, 'interactive', T0 + 1002))!.id, bare);
+  await ev(db, { session_id: 'L1', text: null as never }, T0 + 2);   // a row with no text (a photo alone) is still the live session's
+  assert.equal(await pull(db, 'interactive', T0 + 1003), null);
+});

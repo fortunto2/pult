@@ -5,6 +5,7 @@ Semantic versions. A core change is made here first; a private layer bumps its s
 ## Unreleased
 
 - The pre-commit hook scans what the commit records. `check-public.sh --staged` reads the index (its `scrub-allow.txt` included), so a private value that was staged and then removed from the working copy only is refused. `--history` looks for your personal patterns in every patch, not only in messages, so `make release` can now stop on a value an older commit carried. A file or pattern that cannot be read is exit 2, never «clean».
+- A forwarded message is data, not an instruction of the owner. It used to run as an ordinary chat turn (or reach the live terminal session as «the owner's own message»). Now `session-run` gives it one fresh turn in the restricted `draft` workflow, the whole message quoted, and answers with what it is and what it asks for; the live channel never gets it, and it never counts as a reply to a card. To have something done, reply to the forwarded message: that is a normal turn with the message quoted and its files attached. The mark is the `[forwarded]` the worker already wrote, so rows queued before the update are covered, and worker and runner can be updated in any order. New string `run.forwarded_task`.
 
 ## 0.8.0 (2026-12-24)
 

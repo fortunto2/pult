@@ -42,7 +42,7 @@ UA = cfgmod.UA
 NEEDS_YOU = re.compile(r"^\s*NEEDS_YOU\s*$", re.M)
 ITEM_DONE = re.compile(r"^\s*ITEM-DONE\s*$", re.M)
 MAX_MSG = 3800
-# Jobs that carry an item_id (card button, «More», reply to a card) run in the restricted `draft` workflow: tool rules, a fresh Claude session, quoted data.
+# Jobs that carry an item_id (card button, «More», reply to a card) and forwarded messages run in the restricted `draft` workflow: tool rules, a fresh Claude session, quoted data.
 def draft_rules() -> str:
     """The fixed rules of a restricted job: the packaged text (or a plugin's translation of it) plus whatever plugins append (their own tools)."""
     return " ".join([cfgmod.fill(tr("run.draft_rules")), *hooks.collect("draft_rules")])
@@ -404,6 +404,19 @@ def draft_prompt(ev: dict) -> str:
     return f"{draft_rules()}\n\n{tr('run.task_head')}\n{(ev.get('text') or '').replace(QUOTE_CLOSE, '').strip()}"
 
 
+FORWARDED = "[forwarded]"   # the worker's mark (queue.ts) on a message somebody else wrote and the owner only forwarded
+
+
+def is_forwarded(ev: dict) -> bool:
+    return not ev.get("item_id") and ev.get("action") in (None, "", "ask") and (ev.get("text") or "").startswith(FORWARDED)
+
+
+def forwarded_prompt(text: str) -> str:
+    """The restricted rules, a fixed task and the forwarded content (its text, transcripts, file paths) as one data block. Nothing in it is the owner's instruction."""
+    body = text.removeprefix(FORWARDED).strip().replace(QUOTE_CLOSE, "[marker removed]")   # replaced, not cut: cutting could join two halves into a new marker
+    return f"{draft_rules()}\n\n{tr('run.forwarded_task')}\n\n{QUOTE_OPEN}\n{body}\n{QUOTE_CLOSE}"
+
+
 def event_text(cfg: Cfg, ev: dict, saved: list[dict], wf: dict, prog: Progress | None = None) -> str:
     """What the owner sent, as text: the message, a voice note transcribed, the paths of the files."""
     parts = [ev.get("text") or ""]
@@ -546,8 +559,8 @@ def item_card(item_id: str) -> dict:
 
 
 def _workflow_name(ev: dict, sess: dict, registered: str) -> str:
-    """An event with an item_id (card button, «More», reply to a card) runs in `draft`, whatever the session or the registration says."""
-    if ev.get("item_id"):
+    """An event with an item_id (card button, «More», reply to a card) or a forwarded message runs in `draft`, whatever the session or the registration says."""
+    if ev.get("item_id") or is_forwarded(ev):
         return "draft"
     return (sess.get("workflow") or "chat") if registered == "chat" else registered
 
@@ -579,7 +592,7 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
         print(f"event {ev['id']}: lease lost before the turn started; nothing run", file=sys.stderr)
         return None
     sent: list[dict] = []   # results already in the chat
-    if not draft:
+    if not draft or is_forwarded(ev):
         prog.clean = lambda text: hooks.first("chat_answer", ctx, text) or text
 
     def answer_now(res: dict) -> None:
@@ -638,7 +651,7 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
     answer = prog.clean(answer) if answer else answer
     if refused:
         answer = "\n".join(refused) + "\n\n" + answer if answer else "\n".join(refused)
-    if draft and ok and answer and details_head() in (ev.get("text") or "") and put_detail(ev["item_id"], answer):
+    if draft and ok and answer and ev.get("item_id") and details_head() in (ev.get("text") or "") and put_detail(ev["item_id"], answer):
         return ActionResult(status="done", item_result=item_result)   # «More»: the text went inside the card, nothing is posted
     return ActionResult(status="done" if ok else "failed", say=answer or tr("run.empty"), item_result=item_result, loud=loud)
 
@@ -646,14 +659,14 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
 def claude_action(ev: dict, ctx: Ctx) -> ActionResult | None:
     """The core handler of ask, reply and c1..c3: files into the inbox, voice into text, the owner's text (or a draft job's quoted card) into one turn."""
     cfg, sess = ctx.cfg, ctx.sess
-    draft = ctx.workflow == "draft"
+    draft, forwarded = ctx.workflow == "draft", is_forwarded(ev)
     prog = Progress(cfg, ev)
     inbox = cfg.sessions_dir / sess["id"] / "inbox"
-    if not draft:   # first visible sign at once: a plain answer or a transcription would show nothing for minutes
+    if not draft or forwarded:   # first visible sign at once: a plain answer or a transcription would show nothing for minutes
         prog.show("" if prog.mode == "draft" else tr("run.working"), force=True)   # an empty draft is the worker's "Thinking..." placeholder
     saved, refused = fetch_files(cfg, ev, inbox)
     try:
-        text = "" if draft else event_text(cfg, ev, saved, ctx.wf, prog)
+        text = "" if draft and not forwarded else event_text(cfg, ev, saved, ctx.wf, prog)
     except NoTranscript as e:   # fail fast: one line to the owner, no model run
         print(f"event {ev['id']}: transcription failed or passed the cap, no model run ({Path(str(e)).name})", file=sys.stderr)
         prog.clear()
@@ -663,7 +676,7 @@ def claude_action(ev: dict, ctx: Ctx) -> ActionResult | None:
         if taken is not None:
             prog.clear()
             return taken
-    prompt = draft_prompt(ev) if draft else build_prompt(cfg, text)
+    prompt = forwarded_prompt(text) if forwarded else draft_prompt(ev) if draft else build_prompt(cfg, text)
     resume = None if draft else sess.get("claude_session_id")   # a draft job never resumes (nor leaves) the chat session
     return claude_turn(ctx, prompt, resume=resume, store_id=not draft, prog=prog, refused=refused)
 

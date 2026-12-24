@@ -34,7 +34,10 @@ export const setQueueHooks = (h: QueueHooks[]) => { hooks = [...h]; };
 // Its plain text goes to the 'live' slot; the 'interactive' slot (pult-run) leaves exactly that text alone while attached, and takes it again a minute after the channel dies.
 export const LIVE_FRESH_MS = 60e3, LIVE_WRITE_MS = 20e3;
 export const LIVE_KEY = 'LIVE_SEEN:';
-const PLAIN_OWNER = "priority = 0 AND item_id = '' AND action = 'ask'";   // card buttons and replies to cards carry an item_id: they stay with session-run's restricted draft workflow
+/** The first word of an event whose text somebody else wrote and the owner only forwarded. The worker puts it there and session-run reads it, so a queued row of any version carries it; typing it by hand only restricts the turn. */
+export const FORWARDED = '[forwarded]';
+// card buttons and replies to cards carry an item_id: they stay with session-run's restricted draft workflow, and so does a forwarded message
+const PLAIN_OWNER = `priority = 0 AND item_id = '' AND action = 'ask' AND IFNULL(text, '') NOT LIKE '${FORWARDED}%'`;
 
 /** The live channel's pull is its proof of life: written at most every 20 s (D1 bills rows written). */
 export async function recordLiveSeen(db: D1Database, sessionId: string, now: number): Promise<void> {

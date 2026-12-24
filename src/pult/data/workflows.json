@@ -8,7 +8,7 @@
       "timeout_s": 1500
     },
     "draft": {
-      "_doc": "EVERY event that carries an item_id (card button, «More», reply to a card) runs here, never in `chat`: read and draft only, enforced by the tool rules, not by the prompt. dontAsk denies whatever is not allowed. A fresh Claude session every time (never resumes the chat session, so quoted inbox text cannot ride into a more permissive session). The deny list is checked first. Add your own read-only commands to allowed_tools (a mail search, a notes lookup); never add a command that sends.",
+      "_doc": "EVERY event that carries an item_id (card button, «More», reply to a card) and every forwarded message runs here, never in `chat`: read and draft only, enforced by the tool rules, not by the prompt. dontAsk denies whatever is not allowed. A fresh Claude session every time (never resumes the chat session, so quoted inbox text cannot ride into a more permissive session). The deny list is checked first. Add your own read-only commands to allowed_tools (a mail search, a notes lookup); never add a command that sends.",
       "cwd": "{WORK}",
       "add_dirs": ["{WORK}"],
       "permission_mode": "dontAsk",

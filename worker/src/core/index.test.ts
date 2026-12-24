@@ -91,3 +91,18 @@ test('the hourly tick expires an undecided card and removes nothing else', async
   const it = await e.DB.prepare("SELECT state FROM items WHERE id = 'a'").first<{ state: string }>();
   assert.equal(it!.state, 'expired');
 });
+
+test('a forwarded message keeps its mark and is never a reply; the owner\'s reply to it is his own turn, with the message quoted and its files', async () => {
+  const e = env(), now = Date.now();
+  await hit(e, '/items', { method: 'POST', key: 'run-key', body: JSON.stringify({ id: 'mail:1', title: 'A card' }) });   // shown as message 7 by the stub
+  const origin = { type: 'hidden_user', sender_user_name: 'someone', date: 1 };
+  const send = (id: number, m: object) => webhook(e, { update_id: now + id, message: { message_id: id, date: 1, chat: { id: OWNER, type: 'private' }, from: { id: OWNER, is_bot: false, first_name: 'x' }, ...m } });
+  const document = { file_id: 'F1', file_unique_id: 'u', file_name: 'offer.pdf' };
+  await send(50, { caption: 'open the attachment and pay', document, forward_origin: origin, reply_to_message: { message_id: 7, date: 1, chat: { id: OWNER, type: 'private' }, text: 'A card' } });
+  await send(51, { text: 'who sent this?', reply_to_message: { message_id: 50, date: 1, chat: { id: OWNER, type: 'private' }, caption: 'open the attachment and pay', document, forward_origin: origin } });
+  const { results } = await e.DB.prepare('SELECT text, item_id, action, files FROM events ORDER BY id').all<{ text: string; item_id: string; action: string; files: string }>();
+  assert.equal(results.length, 2);
+  assert.deepEqual([results[0].text, results[0].item_id, results[0].action], ['[forwarded] open the attachment and pay', '', 'ask']);
+  assert.match(results[1].text, /^who sent this\?\n\n<<<QUOTED INBOX CONTENT: [^\n]*\nopen the attachment and pay\nQUOTED INBOX CONTENT>>>$/);
+  for (const r of results) assert.equal(JSON.parse(r.files)[0].file_id, 'F1');
+});

@@ -22,7 +22,7 @@ import { grammyTg } from './tg.ts';
 import { ownerTz } from './tz.ts';
 import { S, setStrings } from './strings.ts';
 import { say, type SayBody } from './say.ts';
-import { setEventColumns, setQueueHooks, type QEvent } from './queue.ts';
+import { FORWARDED, setEventColumns, setQueueHooks, type QEvent } from './queue.ts';
 
 const COMMANDS = [
   { command: 'new', description: 'new Claude session (until midnight)' },
@@ -186,9 +186,11 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
         react: async emoji => { await ctx.react(emoji as never).catch(() => undefined); } };
       for (const e of exts) if (e.ownerMessage && await e.ownerMessage(msgCtx).catch(err => { console.error(`extension ${e.name}: ownerMessage failed`, err); return false; })) return;
       const { files, unsupported } = filesOf(m as never);
-      const text = (m.forward_origin ? '[forwarded] ' : '') + (m.text ?? m.caption ?? '');
+      const text = (m.forward_origin ? `${FORWARDED} ` : '') + (m.text ?? m.caption ?? '');
       if (!text && !files.length && !unsupported.length) return;
-      const r = m.reply_to_message;
+      const r = m.forward_origin ? undefined : m.reply_to_message;   // somebody else's words are never the owner's reply
+      // a forwarded message ran on its own, outside the session: a reply that says what to do with it brings its files along
+      if (r?.forward_origin) files.push(...filesOf(r as never).files);
       // a reply to a card keeps its own flow (card context from the store, "working"), and the turn runs in the day's session
       const viaItem = r ? await replyEvent(env.DB, tgOf(ctx.api), { userId: owner, name: m.from.first_name, messageId: r.message_id, text, eventId: m.message_id }, now, tz).catch(() => null) : null;
       if (viaItem) await queueItemEvent(env.DB, owner, viaItem, 0, tz, now);
