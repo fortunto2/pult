@@ -2,7 +2,7 @@
 # Is this tree safe to publish? Greps the files git would commit for
 #   1. generic shapes that never belong in a public repo (workers.dev hosts, long numeric Telegram ids, key and token shapes, home paths, real e-mail addresses), and
 #   2. your own patterns from a LOCAL file outside the repo: ${PULT_SCRUB_FILE:-~/.config/pult/scrub-patterns.txt}, one extended regex per line, # comments.
-# The personal list never enters the repo. A missing file is a warning, not a failure, so a fresh clone and CI still pass on the generic rules.
+# The personal list never enters the repo. A missing file is a warning, not a failure, so a fresh clone and CI still pass on the generic rules; one that is there and cannot be read is exit 2.
 # Known-fine matches go in scripts/scrub-allow.txt as `path-regex<TAB>content-regex` lines (each with a reason in a # comment above it).
 # The content is the matching line; in a binary file, only the match itself.
 #   scripts/check-public.sh            working tree (tracked and new, not ignored)
@@ -118,7 +118,8 @@ in_history() {  # $1 regex, $2 extra grep flags: the matching history lines
   LC_ALL=C sort -u "$TMP/raw" > "$TMP/hits"
 }
 
-if [ -f "$SCRUB_FILE" ]; then
+if [ -e "$SCRUB_FILE" ] || [ -L "$SCRUB_FILE" ]; then
+  cat -- "$SCRUB_FILE" > "$TMP/patterns" 2>/dev/null || fail "cannot read your personal patterns, $SCRUB_FILE"   # a list that is there and not applied is not a clean scan
   while IFS= read -r re || [ -n "$re" ]; do
     case "$re" in ''|'#'*) continue ;; esac
     scan personal "$re" i
@@ -127,7 +128,7 @@ if [ -f "$SCRUB_FILE" ]; then
       hist="$(head -3 "$TMP/hits" | LC_ALL=C cut -c1-200)"
       [ -n "$hist" ] && { printf 'personal (history): %s\n' "$hist"; bad=1; }
     fi
-  done < "$SCRUB_FILE"
+  done < "$TMP/patterns"
 else
   echo "warning: no personal scrub list at $SCRUB_FILE (set PULT_SCRUB_FILE, see examples/scrub-patterns.example.txt); only the generic rules ran" >&2
 fi

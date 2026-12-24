@@ -91,6 +91,19 @@ def test_what_cannot_be_scanned_is_refused_not_clean(repo, tmp_path):
     assert sh(repo, "scripts/check-public.sh", "--stagd").returncode == 2
 
 
+@pytest.mark.parametrize("broken", ["no permission", "a dangling link", "a directory"])
+def test_a_personal_list_that_cannot_be_read_is_refused_not_clean(repo, tmp_path, broken):
+    scrub = tmp_path / "scrub.txt"
+    if broken == "no permission":
+        scrub.chmod(0)
+    else:
+        scrub.unlink()
+        scrub.mkdir() if broken == "a directory" else scrub.symlink_to(tmp_path / "gone")
+    for mode in ([], ["--staged"], ["--history"]):
+        r = sh(repo, "scripts/check-public.sh", *mode)
+        assert r.returncode == 2 and "clean" not in r.stdout, r.stdout + r.stderr
+
+
 def test_history_finds_a_personal_value_a_later_commit_removed(repo):
     (repo / ".git/hooks/pre-commit").unlink()   # a clone where `make hooks` was never run
     for text in (f"{SECRET}\n", "hello\n"):
