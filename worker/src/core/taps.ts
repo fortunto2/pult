@@ -1,7 +1,7 @@
 // The taps of the button grammar (grammar.ts). Owner only, idempotent (a state guard on every write), ids not text in callback_data.
 // Every tap edits the card to one result line (the next reconcile) and removes the buttons; undo lives for a minute; no new chat message confirms anything.
 import type { Item } from './contract.ts';
-import { DROP_REASONS, EFFORT, SNOOZE_CODES, costUnknown, snoozeAt } from './grammar.ts';
+import { DROP_REASONS, EFFORT, SNOOZE_CODES, costUnknown, datedSnooze, snoozeAt } from './grammar.ts';
 import { EFFORT_MS, pastDeadline, UNDO_MS, settle, undone } from './fsm.ts';
 import { firstFreeDay } from './protected.ts';
 import { keyboard } from './render.ts';
@@ -12,7 +12,7 @@ import { cards } from './cardconfig.ts';
 import type { Tg } from './tg.ts';
 
 const CODES = new Set(['dm', 'pk', 'pl', 'un', 'done', ...DROP_REASONS.map(r => r[0]), ...SNOOZE_CODES, ...EFFORT.map(e => e[0]), 'a0', 'a1', 'a2']);
-export const isGrammarTap = (a: string) => CODES.has(a);
+export const isGrammarTap = (a: string) => CODES.has(a) || datedSnooze(a, 0, 'UTC') !== null;
 
 /** The toast of a snooze refused by a hard deadline. */
 export const deadlineToast = (d: string) => t('tap_deadline', { date: `${d.slice(8, 10)}.${d.slice(5, 7)}` });
@@ -73,12 +73,15 @@ export async function grammarTap(e: TapEnv, item: Item, action: string): Promise
     const ok = await close('dropped', `drop:${reason}`, { drop_reason: reason });
     return ok ? { toast: reason === 'mute' ? S.tap_muted : why[2] === 'mute' ? S.tap_removed_unmutable : S.tap_removed, changed: true } : lost();
   }
-  if (SNOOZE_CODES.includes(action)) {
-    const free = await firstFreeDay(db, now, tz), at = snoozeAt(action, now, tz, free);
-    if (at === null) return { toast: S.tap_time_passed, changed: false };
+  const on = datedSnooze(action, now, tz), code = on?.code ?? action;
+  if (SNOOZE_CODES.includes(code)) {
+    const menu = code[0] === 'd' ? 'pick' : true;
+    if (!on && (code === 'sf' || menu === 'pick')) return menuTo(menu, S.tap_outdated);   // drawn before the button carried its day: which one it showed is unknown, so the menu opens again with today's
+    const at = on ? on.at : snoozeAt(code, now, tz);
+    if (at === null) return on ? menuTo(menu, S.tap_time_passed) : { toast: S.tap_time_passed, changed: false };
     const hard = pastDeadline(item, at, tz);   // refused, one line naming it
     if (hard) return { toast: deadlineToast(hard), changed: false };
-    const st = settle(item, 'snoozed', now, by, `snooze:${action}`, at, tz);
+    const st = settle(item, 'snoozed', now, by, `snooze:${code}`, at, tz);
     return st && await applySettle(db, item, st, ui()) ? { toast: S.tap_snoozed, changed: true } : lost();
   }
   return null;

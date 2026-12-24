@@ -8,6 +8,7 @@ import { draftRoute } from './drafts-api.ts';
 import type { Env } from './env.ts';
 import { CORE_MIGRATIONS, migrate } from './migrations.ts';
 import type { ItemEvent } from './replies.ts';
+import { setProtected } from './protected.ts';
 import { getItem, itemLog } from './store.ts';
 import { fakeTg, makeDb, noSleep, type Call } from './testkit.ts';
 
@@ -239,4 +240,54 @@ test('format v1:<short>:snooze_tomorrow, on /open and on old cards: refused past
   assert.equal((await r.get('bill:1')).state, 'shown');
   assert.equal(await r.press(`v1:${(await r.get('bill:2')).short}:snooze_tomorrow`), 'back tomorrow');
   assert.equal((await r.get('bill:2')).snooze_until, Date.UTC(2026, 10, 20, 8, 0));
+});
+
+const LATE = Date.UTC(2026, 10, 19, 23, 59);   // a Thursday
+test('a day button pressed after midnight snoozes until the day it shows; a day whose morning has passed offers the menu again', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  const { short } = await r.get('gmail:1');
+  await r.press(`v1:${short}:pk`, LATE);
+  const fri = r.button('Fri 20.11');
+  assert.equal(await r.press(fri, Date.UTC(2026, 10, 20, 9, 1)), 'that time has passed');
+  assert.ok(r.button('Sat 21.11') && !r.shown().some(k => k.text === 'Fri 20.11'));
+  assert.equal((await r.get('gmail:1')).state, 'shown');
+  assert.equal(await r.press(fri, LATE + 2 * MIN), 'snoozed');
+  assert.equal((await r.get('gmail:1')).snooze_until, Date.UTC(2026, 10, 20, 9, 0));
+  assert.ok((await itemLog(r.db, OWNER, 'gmail:1')).some(l => l.note === 'snooze:d1'), 'the log keeps the code its readers know');
+});
+
+test('the first free day and Monday keep their date when the calendar or the week moves on', async () => {
+  const r = await setup();
+  await setProtected(r.db, { '2026-11-19': 'trip', '2026-11-20': 'trip' }, T0);
+  await r.post(mailCard);
+  const { short } = await r.get('gmail:1');
+  await r.press(`v1:${short}:pl`, T0);
+  const free = r.button('Sat 21.11');
+  await setProtected(r.db, { '2026-11-19': 'trip' }, T0);   // a refresh: the 20th is free now
+  assert.equal(await r.press(free, T0 + MIN), 'snoozed');
+  assert.equal((await r.get('gmail:1')).snooze_until, Date.UTC(2026, 10, 21, 8, 0));
+
+  await r.post({ ...mailCard, id: 'gmail:2' });
+  const two = (await r.get('gmail:2')).short, SUN = Date.UTC(2026, 10, 22, 23, 59);
+  await r.press(`v1:${two}:pl`, SUN);
+  assert.equal(await r.press(r.button('Mon'), SUN + 2 * MIN), 'snoozed');
+  assert.equal((await r.get('gmail:2')).snooze_until, Date.UTC(2026, 10, 23, 9, 0));
+});
+
+test('formats before dates: a bare day code is refused and the menu opens with dates; st, sm and sv, which name no date, still work', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  const { short } = await r.get('gmail:1');
+  for (const a of ['d1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7', 'sf']) {
+    assert.match(String(await r.press(`v1:${short}:${a}`)), /out of date/, a);
+    assert.equal((await r.get('gmail:1')).state, 'shown', a);
+  }
+  await r.press(`v1:${short}:d1`);
+  assert.match(r.button('Fri 20.11'), /:d1_20261120$/);
+  for (const [a, until] of [['st', Date.UTC(2026, 10, 20, 8, 0)], ['sm', Date.UTC(2026, 10, 23, 9, 0)], ['sv', Date.UTC(2026, 10, 19, 19, 0)]] as const) {
+    await r.post({ ...mailCard, id: `gmail:${a}` });
+    assert.equal(await r.press(`v1:${(await r.get(`gmail:${a}`)).short}:${a}`), 'snoozed', a);
+    assert.equal((await r.get(`gmail:${a}`)).snooze_until, until, a);
+  }
 });

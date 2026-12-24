@@ -41,6 +41,18 @@ export function snoozeAt(code: string, now: number, tz: string, free?: string | 
   return n ? localToInstant(addDays(today.date, Number(n[1])), '09:00', tz) : null;
 }
 
+// A button that names a calendar day carries it (`d1_20261120`): the code alone means another day after midnight, or after the protected days change.
+const DATED = /^(d[1-7]|sf|sm)_(\d{4})(\d{2})(\d{2})$/;
+const dated = (code: string, at: number, tz: string) => `${code}_${parts(at, tz).date.replaceAll('-', '')}`;
+/** The snooze code and the wake-up time of a dated button; `at` is null when that morning has passed (or is no day the menu offers). Null when the action is not a dated one. */
+export function datedSnooze(action: string, now: number, tz: string): { code: string; at: number | null } | null {
+  const m = DATED.exec(action);
+  if (!m) return null;
+  const date = `${m[2]}-${m[3]}-${m[4]}`, day = Date.parse(`${date}T12:00:00Z`);
+  const at = day > now - 2 * 86400e3 && day < now + 33 * 86400e3 ? localToInstant(date, m[1] === 'sf' ? '08:00' : '09:00', tz) : null;
+  return { code: m[1], at: at !== null && at > now ? at : null };
+}
+
 const cb = (short: string, a: string, rev?: string) => `v1:${short}:${rev ? `${rev}:` : ''}${a}`;
 
 /** The revision a positional button (an answer a0..a2, a custom c1..c3) is drawn for, 14 hex: the content hash plus `meta`, which holds the question and its answers and is not in that hash.
@@ -59,13 +71,13 @@ export function decisionRows(item: Item, menu: Menu, extras: GButton[], ctx: Gra
   const now = ctx.now ?? Date.now(), tz = ctx.tz ?? 'UTC';
   if (menu === 'drop') return [DROP_REASONS.slice(0, 3).map(([c, l]) => t(S[l], c)), [...DROP_REASONS.slice(3).map(([c, l]) => t(S[l], c)), t(S.back, 'snooze_back')].slice(0, 3)];
   if (menu === 'pick') {
-    const days = [1, 2, 3, 4, 5, 6, 7].map(n => t(dayLabel(snoozeAt(`d${n}`, now, tz)!, tz), `d${n}`));
+    const days = [1, 2, 3, 4, 5, 6, 7].map(n => { const at = snoozeAt(`d${n}`, now, tz)!; return t(dayLabel(at, tz), dated(`d${n}`, at, tz)); });
     return [days.slice(0, 3), days.slice(3, 6), [days[6], t(S.back, 'pl')]];
   }
   if (menu === true) {   // "Later" opened
     const eve = snoozeAt('sv', now, tz) !== null ? [t(S.snooze_evening, 'sv')] : [];
-    const second = ctx.free ? t(dayLabel(snoozeAt('sf', now, tz, ctx.free)!, tz), 'sf') : t(S.snooze_tomorrow, 'st');   // a protected day offers the first free day first
-    return [[...eve, second, t(S.snooze_monday, 'sm')].slice(0, 3), [t(S.snooze_pick, 'pk'), t(S.back, 'snooze_back')]];
+    const free = snoozeAt('sf', now, tz, ctx.free), second = free !== null ? t(dayLabel(free, tz), dated('sf', free, tz)) : t(S.snooze_tomorrow, 'st');   // a protected day offers the first free day first
+    return [[...eve, second, t(S.snooze_monday, dated('sm', snoozeAt('sm', now, tz)!, tz))].slice(0, 3), [t(S.snooze_pick, 'pk'), t(S.back, 'snooze_back')]];
   }
   const answers = metaOf(item).answers;
   const hot = item.urgency === 'now' ? 'danger' : item.urgency === 'today' ? 'primary' : 'success';
