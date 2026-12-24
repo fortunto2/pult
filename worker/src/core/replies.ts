@@ -20,14 +20,16 @@ export function context(item: Item): string {
   return `${S[KIND_KEY[item.kind]]} "${item.title}" (id ${item.id})${item.body ? `\n${item.body}` : ''}`.slice(0, 1500);
 }
 
-/** A reply to message `messageId` of this user. Null when the message is not an item of theirs. */
+/** A reply to message `messageId` of this user. Null only when the message is not an item of theirs; a failure throws, so a card reply never passes for a chat message. */
 export async function replyEvent(db: D1Database, tg: Tg, q: { userId: number; name: string; messageId: number; text: string; eventId: number; voice?: boolean }, now: number, tz: string): Promise<ItemEvent | null> {
   const item = await getByMessage(db, q.userId, q.messageId);
   if (!item) return null;
   // A reply to a card that carries a drafted answer is an instruction to REWRITE it: its own action, the text (or the voice note) is the instruction.
   const fix = item.kind === 'decision' && ['new', 'shown'].includes(item.state) && (!!draftOf(item) || !!replyOf(item));
   const said = q.text.trim() || (q.voice ? S.voice_note : '');
-  if (await applyWork(db, item, fix ? t('fixing', { said }).slice(0, 80) : q.text, now, `user:${q.userId}`, 'reply')) await reconcile(db, tg, q.userId, now, tz);
+  if (await applyWork(db, item, fix ? t('fixing', { said }).slice(0, 80) : q.text, now, `user:${q.userId}`, 'reply')) {
+    await reconcile(db, tg, q.userId, now, tz).catch(e => console.error('render after a card reply failed', e));   // the card is already working: its job must go out, the next render catches up
+  }
   return { id: q.eventId, at: now, text: fix ? `${FIX_HEAD}\n${q.text}` : q.text, quoted: context(item), from: { id: q.userId, name: q.name }, item: { id: item.id, kind: item.kind, title: item.title }, ...(fix ? { action: 'reply_fix' } : {}) };
 }
 

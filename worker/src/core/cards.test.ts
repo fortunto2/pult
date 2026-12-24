@@ -5,7 +5,8 @@ import { handleCallback } from './callbacks.ts';
 import { replyEvent, type ItemEvent } from './replies.ts';
 import { callbackData } from './render.ts';
 import { reconcile } from './reconcile.ts';
-import { getByShort, getItem, itemLog, upsertItem } from './store.ts';
+import { CORE_MIGRATIONS, statements } from './migrations.ts';
+import { getByMessage, getByShort, getItem, itemLog, markSent, upsertItem } from './store.ts';
 import { fakeTg, makeDb, noSleep } from './testkit.ts';
 
 const OWNER = 42, NOW = 1_700_000_000_000;
@@ -94,4 +95,39 @@ test('a reply to a card message becomes an event that quotes the card from the s
 test('short ids are stable per owner and id', async () => {
   const db = makeDb(), { short, id } = await card(db);
   assert.equal((await getByShort(db, OWNER, short))!.id, id);
+});
+
+test('a reply to an older message of a card that was sent again is still a reply to that card', async () => {
+  const db = makeDb(), tg = fakeTg();
+  await card(db);
+  await reconcile(db, tg, OWNER, NOW, 'UTC', noSleep);
+  const it = (await getItem(db, OWNER, 'mail:1'))!, first = it.tg_message_id!;
+  await markSent(db, it, first + 50, 'h', NOW + 1, false, true);   // bumped: a new message, the old one could not be deleted
+  const reply = (messageId: number, userId = OWNER) => replyEvent(db, tg, { userId, name: 'o', messageId, text: 'say no', eventId: 5 }, NOW + 5, 'UTC');
+  assert.equal((await reply(first))?.item.id, 'mail:1');
+  assert.equal((await reply(first + 50))?.item.id, 'mail:1');
+  assert.equal(await reply(first, 77), null, 'another user\'s message ids mean nothing here');
+});
+
+test('core:0004 learns the messages a database already knows: the current one and the first one in the log', async () => {
+  const db = makeDb();
+  await card(db);
+  await db.prepare('DELETE FROM item_msgs').run();
+  await db.prepare("UPDATE items SET tg_message_id = 300, msg_state = 'gone' WHERE id = 'mail:1'").run();
+  for (const [by, note] of [['bot', 'message 200'], ['job', 'message 201'], ['bot', 'message soon']]) await db.prepare("INSERT INTO item_log (user_id, item_id, at, to_state, by, note) VALUES (?, 'mail:1', 1, 'shown', ?, ?)").bind(OWNER, by, note).run();
+  for (const q of statements(CORE_MIGRATIONS.find(m => m.id === 'core:0004_item_msgs')!)) await db.prepare(q).run();
+  const ids = async (n: number) => (await getByMessage(db, OWNER, n))?.id ?? null;
+  assert.deepEqual([await ids(300), await ids(200), await ids(201)], ['mail:1', 'mail:1', null]);
+});
+
+test('a card reply whose render fails still becomes the card\'s job; a failed lookup throws instead of passing for a chat message', async () => {
+  const db = makeDb(), tg = fakeTg();
+  await card(db);
+  await reconcile(db, tg, OWNER, NOW, 'UTC', noSleep);
+  const mid = (await getItem(db, OWNER, 'mail:1'))!.tg_message_id!, prepare = db.prepare.bind(db);
+  const q = { userId: OWNER, name: 'o', messageId: mid, text: 'say no', eventId: 5 };
+  db.prepare = sql => { if (/held = 0 LIMIT/.test(sql)) throw new Error('D1 is busy'); return prepare(sql); };
+  assert.equal((await replyEvent(db, tg, q, NOW + 5, 'UTC'))?.item.id, 'mail:1');
+  db.prepare = sql => { if (/FROM items .*tg_message_id = \?/.test(sql)) throw new Error('D1 is busy'); return prepare(sql); };
+  await assert.rejects(replyEvent(db, tg, q, NOW + 6, 'UTC'), /busy/);
 });

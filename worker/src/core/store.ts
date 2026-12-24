@@ -133,6 +133,7 @@ export async function markSent(db: D1Database, i: Item, messageId: number, hash:
     logStmt(db, { user_id: i.user_id, item_id: i.id, at: now, from_state: 'new' as State, to_state: 'shown', by: 'bot', note: `message ${messageId}` }),
     db.prepare(`UPDATE items SET msg_state = 'live', tg_message_id = ?, shown_at = ?, rendered_hash = ?${rang ? ', loud_sent_at = ?' : ''}${bumped ? ', bumped_at = ?' : ''}
       WHERE user_id = ? AND id = ?`).bind(messageId, now, hash, ...(rang ? [now] : []), ...(bumped ? [now] : []), i.user_id, i.id),
+    db.prepare('INSERT OR REPLACE INTO item_msgs (user_id, tg_message_id, item_id) VALUES (?,?,?)').bind(i.user_id, messageId, i.id),
   ]);
 }
 
@@ -151,8 +152,10 @@ export async function markGone(db: D1Database, i: Item): Promise<void> {
   await db.prepare("UPDATE items SET msg_state = 'gone' WHERE user_id = ? AND id = ?").bind(i.user_id, i.id).run();
 }
 
+/** The card a message shows or once showed. Null means the message was never a card, so a reply to it may be a chat turn. */
 export async function getByMessage(db: D1Database, userId: number, messageId: number): Promise<Item | null> {
-  const r = await db.prepare("SELECT * FROM items WHERE user_id = ? AND tg_message_id = ? AND msg_state IN ('live','collapsed')").bind(userId, messageId).first<Row>();
+  const r = await db.prepare("SELECT * FROM items WHERE user_id = ? AND tg_message_id = ? AND msg_state IN ('live','collapsed')").bind(userId, messageId).first<Row>()
+    ?? await db.prepare('SELECT i.* FROM item_msgs m JOIN items i ON i.user_id = m.user_id AND i.id = m.item_id WHERE m.user_id = ? AND m.tg_message_id = ?').bind(userId, messageId).first<Row>();
   return r ? rowToItem(r) : null;
 }
 

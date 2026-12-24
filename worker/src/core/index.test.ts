@@ -106,3 +106,15 @@ test('a forwarded message keeps its mark and is never a reply; the owner\'s repl
   assert.match(results[1].text, /^who sent this\?\n\n<<<QUOTED INBOX CONTENT: [^\n]*\nopen the attachment and pay\nQUOTED INBOX CONTENT>>>$/);
   for (const r of results) assert.equal(JSON.parse(r.files)[0].file_id, 'F1');
 });
+
+test('a reply that cannot be looked up is refused out loud, never queued as a chat turn', async () => {
+  const e = env();
+  await hit(e, '/items', { method: 'POST', key: 'run-key', body: JSON.stringify({ id: 'mail:1', title: 'A card' }) });
+  const prepare = e.DB.prepare.bind(e.DB), before = stub.calls.length;
+  e.DB.prepare = sql => { if (/FROM items .*tg_message_id = \?/.test(sql)) throw new Error('D1 is busy'); return prepare(sql); };
+  const u = update(OWNER, 'approve it');
+  const r = await webhook(e, { ...u, message: { ...u.message, reply_to_message: { message_id: 7, date: 1, chat: { id: OWNER, type: 'private' } } } });
+  assert.equal(r.status, 200);
+  assert.equal(await eventsCount(e), 0);
+  assert.equal(stub.calls.slice(before).filter(c => c.method === 'sendMessage').at(-1)?.body.text, 'could not queue it');
+});

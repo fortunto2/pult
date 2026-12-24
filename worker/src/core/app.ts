@@ -13,7 +13,7 @@ import { hourly } from './hourly.ts';
 import { CORE_MIGRATIONS, migrate } from './migrations.ts';
 import { appRoute, authenticate, authenticateUser, WRITE_KEY, writeEnabled } from './miniapp/api.ts';
 import { appAsset } from './miniapp/assets.ts';
-import { replyEvent } from './replies.ts';
+import { replyEvent, type ItemEvent } from './replies.ts';
 import { callbackData, setButtonOptions } from './render.ts';
 import { getSetting, putSetting } from './settings.ts';
 import { isQueuePath, sessionsRoute } from './sessions-api.ts';
@@ -192,7 +192,13 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
       // a forwarded message ran on its own, outside the session: a reply that says what to do with it brings its files along
       if (r?.forward_origin) files.push(...filesOf(r as never).files);
       // a reply to a card keeps its own flow (card context from the store, "working"), and the turn runs in the day's session
-      const viaItem = r ? await replyEvent(env.DB, tgOf(ctx.api), { userId: owner, name: m.from.first_name, messageId: r.message_id, text, eventId: m.message_id }, now, tz).catch(() => null) : null;
+      let viaItem: ItemEvent | null = null;
+      try { if (r) viaItem = await replyEvent(env.DB, tgOf(ctx.api), { userId: owner, name: m.from.first_name, messageId: r.message_id, text, eventId: m.message_id }, now, tz); }
+      catch (e) {   // it may be a reply to a card: say so and queue nothing, a chat turn has more rights than a card's job
+        console.error('reply lookup failed', e);
+        await ctx.reply(S.queue_failed, { reply_parameters: { message_id: m.message_id, allow_sending_without_reply: true } }).catch(() => undefined);
+        return;
+      }
       if (viaItem) await queueItemEvent(env.DB, owner, viaItem, 0, tz, now);
       const o = viaItem ? null : await inbound(env, { userId: owner, messageId: m.message_id, text, replyTo: r?.message_id, quoted: r ? (r.text ?? r.caption ?? '') : '', files, unsupported }, now, tz);
       await ctx.react('👀').catch(() => undefined);

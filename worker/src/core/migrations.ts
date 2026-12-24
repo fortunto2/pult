@@ -22,6 +22,13 @@ export const CORE_MIGRATIONS: Migration[] = [
   ] },
   // Who holds a lease and since when: the slots of an extension and the heartbeat ceiling need them. Both exist already on a database that grew them elsewhere.
   { id: 'core:0003_lease_columns', addColumns: [{ table: 'events', column: 'lease_started', ddl: 'INTEGER' }, { table: 'events', column: 'leased_by', ddl: 'TEXT' }] },
+  // Every message a card was ever shown as: a card sent again gets a new message, and a reply to the old one is still a reply to that card.
+  // Filled from what a database already knows: the current messages, and the log line of each first send.
+  { id: 'core:0004_item_msgs', sql: [
+    'CREATE TABLE IF NOT EXISTS item_msgs (user_id INTEGER NOT NULL, tg_message_id INTEGER NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY (user_id, tg_message_id))',
+    'INSERT OR IGNORE INTO item_msgs (user_id, tg_message_id, item_id) SELECT user_id, tg_message_id, id FROM items WHERE tg_message_id IS NOT NULL',
+    "INSERT OR IGNORE INTO item_msgs (user_id, tg_message_id, item_id) SELECT user_id, CAST(substr(note, 9) AS INTEGER), item_id FROM item_log WHERE by = 'bot' AND note GLOB 'message [0-9]*' ORDER BY n DESC",
+  ] },
   // Later core changes are appended here as `core:NNNN_name`, additive only, and never edit an entry that has shipped.
 ];
 
