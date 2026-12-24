@@ -22,7 +22,8 @@ import { grammyTg } from './tg.ts';
 import { ownerTz } from './tz.ts';
 import { S, setStrings } from './strings.ts';
 import { say, type SayBody } from './say.ts';
-import { FORWARDED, setEventColumns, setQueueHooks, type QEvent } from './queue.ts';
+import { eventByUpdate, FORWARDED, setEventColumns, setQueueHooks, type QEvent } from './queue.ts';
+import { reconcile } from './reconcile.ts';
 
 const COMMANDS = [
   { command: 'new', description: 'new Claude session (until midnight)' },
@@ -114,6 +115,9 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
 
   function handlers(b: Bot, env: Env & X, tz: string) {
     const owner = Number(env.CHAT_ID), tgOf = (api: Api) => grammyTg(api, env.RICH !== '0');
+    // Telegram delivers an update again until it gets our 200. The key goes into the event, so a repeat finds its job. Both ids: after a quiet week the update ids restart at a random number.
+    const updateKey = (ctx: Context, id: number | string) => `tg:${ctx.update.update_id}:${id}`;
+    const queueCard = async (ctx: Context, e: ItemEvent, priority: number, now: number, key: string) => { if (await queueItemEvent(env.DB, owner, e, priority, tz, now, key)) await reconcile(env.DB, tgOf(ctx.api), owner, now, tz); };
     // The stop button on a streamed draft. Its update has no `from`; the chat is the owner's private chat or nothing happens.
     b.use(async (ctx, next) => {
       const g = (ctx.update as { stopped_message_generation?: { chat?: { id?: number }; draft_id?: number } }).stopped_message_generation;
@@ -191,8 +195,10 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
       // Telegram no longer shows us an old message (date 0): only the card's own message proves that the button is not a shifted one of an old list
       const unseen = msg?.date === 0 && !marked && /:(?:done|snooze_tomorrow)$/.test(data) && (await getByMessage(env.DB, owner, msg.message_id))?.id !== pressed?.id;
       if (pressed && (unseen || misnumbered(msg as never, data, pressed.title, marked))) { await ctx.answerCallbackQuery({ text: S.tap_outdated }).catch(() => undefined); return; }
+      const key = updateKey(ctx, ctx.callbackQuery.id);
+      let nth = 0;   // a deployment's own button may queue several jobs with one press
       await handleCallback(env.DB, tgOf(ctx.api), owner, { fromId: ctx.from.id, data: marked ? data.slice(0, -NUMBERED.length) : data, queryId: ctx.callbackQuery.id, name: ctx.from.first_name },
-        now, tz, undefined, async e => { await queueItemEvent(env.DB, owner, e, 1, tz, now); }, { sendCap: sendCap(env) });
+        now, tz, undefined, async e => { await queueCard(ctx, e, 1, now, nth++ ? `${key}:${nth}` : key); }, { sendCap: sendCap(env), updateKey: key });
     });
     // His message is a turn in a session (reply > the target he chose today > the day's main), queued for the runner.
     b.on('message', async ctx => {
@@ -201,7 +207,8 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
       const msgCtx: MessageCtx<X> = { ...ctxOf(env, ctx.api, now, tz), message: m, text: m.text ?? m.caption ?? '', forwarded: !!m.forward_origin, replyToMessageId: m.reply_to_message?.message_id,
         reply: async (text, o) => (await ctx.reply(text, { ...(o?.markup ? { reply_markup: o.markup as never } : {}), ...(o?.silent ? { disable_notification: true } : {}), ...(o?.replyTo === null ? {} : { reply_parameters: { message_id: o?.replyTo ?? m.message_id, allow_sending_without_reply: true } }) }).catch(() => undefined))?.message_id,
         react: async emoji => { await ctx.react(emoji as never).catch(() => undefined); } };
-      for (const e of exts) if (e.ownerMessage && await e.ownerMessage(msgCtx).catch(err => { console.error(`extension ${e.name}: ownerMessage failed`, err); return false; })) return;
+      const key = updateKey(ctx, m.message_id), queued = await eventByUpdate(env.DB, key);   // delivered again after its event was stored: only what is left is done, the extensions and the card have had it
+      if (!queued) for (const e of exts) if (e.ownerMessage && await e.ownerMessage(msgCtx).catch(err => { console.error(`extension ${e.name}: ownerMessage failed`, err); return false; })) return;
       const { files, unsupported } = filesOf(m as never);
       const text = (m.forward_origin ? `${FORWARDED} ` : '') + (m.text ?? m.caption ?? '');
       if (!text && !files.length && !unsupported.length) return;
@@ -210,14 +217,14 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
       if (r?.forward_origin) files.push(...filesOf(r as never).files);
       // a reply to a card keeps its own flow (card context from the store, "working"), and the turn runs in the day's session
       let viaItem: ItemEvent | null = null;
-      try { if (r) viaItem = await replyEvent(env.DB, tgOf(ctx.api), { userId: owner, name: m.from.first_name, messageId: r.message_id, text, eventId: m.message_id }, now, tz); }
+      try { if (r && !queued) viaItem = await replyEvent(env.DB, tgOf(ctx.api), { userId: owner, name: m.from.first_name, messageId: r.message_id, text, eventId: m.message_id }, now, tz); }
       catch (e) {   // it may be a reply to a card: say so and queue nothing, a chat turn has more rights than a card's job
         console.error('reply lookup failed', e);
         await ctx.reply(S.queue_failed, { reply_parameters: { message_id: m.message_id, allow_sending_without_reply: true } }).catch(() => undefined);
         return;
       }
-      if (viaItem) await queueItemEvent(env.DB, owner, viaItem, 0, tz, now);
-      const o = viaItem ? null : await inbound(env, { userId: owner, messageId: m.message_id, text, replyTo: r?.message_id, quoted: r ? (r.text ?? r.caption ?? '') : '', files, unsupported }, now, tz);
+      if (viaItem) await queueCard(ctx, viaItem, 0, now, key);
+      const o = viaItem || queued?.item_id ? null : await inbound(env, { userId: owner, messageId: m.message_id, text, replyTo: r?.message_id, quoted: r ? (r.text ?? r.caption ?? '') : '', files, unsupported, updateKey: key, queued }, now, tz);
       await ctx.react('👀').catch(() => undefined);
       const lines = [...(o?.refusals ?? []), ...(o?.pauseLine ? [o.pauseLine] : [])];
       if (lines.length) await ctx.reply(lines.join('\n'), { reply_parameters: { message_id: m.message_id } }).catch(() => undefined);

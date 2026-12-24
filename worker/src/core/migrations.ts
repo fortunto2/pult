@@ -31,6 +31,9 @@ export const CORE_MIGRATIONS: Migration[] = [
   ] },
   // The task of the mail that was approved: the card may carry another draft by the time the runner reports. NULL on a row from before this column.
   { id: 'core:0005_send_task', addColumns: [{ table: 'draft_sends', column: 'task', ddl: 'TEXT' }] },
+  // The Telegram update an event came from: a redelivered update finds its event instead of queueing a second one. NULL on every older row and on jobs that come from no update, and the index leaves those out.
+  { id: 'core:0006_update_key', addColumns: [{ table: 'events', column: 'update_key', ddl: 'TEXT' }],
+    sql: ['CREATE UNIQUE INDEX IF NOT EXISTS events_update_key ON events (update_key) WHERE update_key IS NOT NULL'] },
   // Later core changes are appended here as `core:NNNN_name`, additive only, and never edit an entry that has shipped.
 ];
 

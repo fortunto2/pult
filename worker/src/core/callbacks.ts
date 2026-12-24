@@ -5,6 +5,7 @@ import { cards } from './cardconfig.ts';
 import { DEFAULT_SENDS_PER_DAY, draftOf, finishSend, phaseOf, tapCancel, tapConfirm, tapSend } from './drafts.ts';
 import { cardRev } from './grammar.ts';
 import { canReply, keyboard, renderKey, sendable, REVEAL, STALE, SNOOZE_BACK, SNOOZE_MENU } from './render.ts';
+import { eventByUpdate } from './queue.ts';
 import { reconcile } from './reconcile.ts';
 import { firstFreeDay } from './protected.ts';
 import { deadlineToast, grammarTap, isGrammarTap } from './taps.ts';
@@ -22,6 +23,8 @@ export interface CallbackOpts {
   sessions?: boolean;
   /** confirmed sends per local day (send-on-confirm). */
   sendCap?: number;
+  /** The Telegram update of this press: `enqueue` stores it with the job, so a press delivered again is recognised. */
+  updateKey?: string;
 }
 
 export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: { fromId: number; data: string; queryId: string; name?: string }, now: number, tz: string,
@@ -43,6 +46,11 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
   }
   const who = { userId: owner, name: q.name ?? 'owner' };
   const sy = /^sy_([0-9a-f]{12})$/.exec(action);
+  if (opts.updateKey && (sy || action === 'rp' || /^c[1-3]$/.test(action)) && await eventByUpdate(db, opts.updateKey)) {   // Telegram delivers this press again and its job exists: marking the card as worked on once more would leave it waiting for a job that never comes
+    const text = await answer(S.already_running);
+    await reconcile(db, tg, owner, now, tz, sleep);
+    return text;
+  }
   if (action === 'send_draft' || action === 'sn' || action === 'fix_draft' || sy) {   // send on confirm: only on a card that carries a draft; not in the item's action list on purpose
     if (action === 'fix_draft') return answer(S.fix_prompt);
     if (action !== 'sn' && (!sessions || !enqueue)) return answer(S.queue_off_send);

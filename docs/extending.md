@@ -177,6 +177,7 @@ It becomes a tab. A deep link `https://t.me/<bot>/<app>?startapp=panel_pings_3` 
 - `lease(row)`: `{ ms, maxMs? }` per event; `maxMs` is a ceiling counted from `events.lease_started`, after which a heartbeat is refused.
 - `beforeRecover(db, now)`: runs while dead leases are still `running` (mark who lost them). `expiry: [{ where, ms }]`: queued events matching `where` live `ms` instead of a day.
 - `enqueue(db, { ..., extra: { role: 'member' } })` overrides the extensions' `eventColumns` for one insert; priority 3 is for other people's events and goes to the interactive slot after 0 and 1.
+- `enqueue(db, { ..., update_key: 'notes:' + c.queryId })` makes the job safe against a repeated delivery: Telegram sends an update again until it gets a 200, and the second insert with the same key is ignored and returns the first event's id. Start the key with your extension's name and take the rest from the update (`queryId`, or chat and `message_id`); two jobs from one update need two keys. The core sets it for its own messages, replies and buttons, and for what `onAction` queues through the `enqueue` it is given.
 
 `Extension.say.before(ctx, body)` runs before POST /say sends anything and may return a Response (a content wall, a rest period). `/say` accepts `key`, `replace`, `silent`, `reply_to`, `keyboard`, `photo_b64`, `doc_b64` + `doc_name`; `issue`, `thread`, `topic` are ignored.
 

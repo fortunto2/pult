@@ -4,7 +4,7 @@
 export interface QEvent {
   id: number; user_id: number; role?: string; item_id: string; action: string; priority: number; session_id: string | null;
   text: string | null; files: { file_id: string; kind: string; size?: number; name?: string; mime?: string }[]; reply_to: number | null; stop_requested: number;
-  lease_id?: string | null; status: string; attempts: number; created_at: number;
+  lease_id?: string | null; status: string; attempts: number; created_at: number; update_key?: string | null;
 }
 export const LEASE_MS = 90_000, EXPIRE_MS = 24 * 3600e3, MAX_ATTEMPTS = 3;
 export type Slot = 'interactive' | 'background' | 'live';
@@ -51,11 +51,13 @@ const row = (r: Record<string, unknown>): QEvent => ({ ...(r as unknown as QEven
 let extraColumns: Record<string, string | number | null> = {};
 export const setEventColumns = (c: Record<string, string | number | null>) => { extraColumns = { ...c }; };
 
-export async function enqueue(db: D1Database, e: { user_id: number; session_id: string | null; text: string; files?: QEvent['files']; priority: number; reply_to?: number | null; item_id?: string; action?: string; extra?: Record<string, string | number | null> }, now: number): Promise<number> {
-  const x = { ...extraColumns, ...(e.extra ?? {}) };   // `extra` is per call (say role 'member'); the extensions' eventColumns are the default every insert needs
+/** `update_key` names the Telegram update the job comes from. Telegram delivers an update again when our answer was lost: the second insert is ignored and the id of the first event comes back. */
+export async function enqueue(db: D1Database, e: { user_id: number; session_id: string | null; text: string; files?: QEvent['files']; priority: number; reply_to?: number | null; item_id?: string; action?: string; extra?: Record<string, string | number | null>; update_key?: string }, now: number): Promise<number> {
+  const x = { ...extraColumns, ...(e.extra ?? {}), ...(e.update_key ? { update_key: e.update_key } : {}) };   // `extra` is per call (say role 'member'); the extensions' eventColumns are the default every insert needs
   const cols = ['user_id', 'item_id', 'action', 'created_at', 'priority', 'session_id', 'text', 'files', 'reply_to', ...Object.keys(x)];
   const vals = [e.user_id, e.item_id ?? '', e.action ?? 'ask', now, e.priority, e.session_id, e.text, e.files?.length ? JSON.stringify(e.files) : null, e.reply_to ?? null, ...Object.values(x)];
-  const r = await db.prepare(`INSERT INTO events (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(',')})`).bind(...vals).run();
+  const r = await db.prepare(`INSERT INTO events (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(',')})${e.update_key ? ' ON CONFLICT (update_key) WHERE update_key IS NOT NULL DO NOTHING' : ''}`).bind(...vals).run();
+  if (e.update_key && !r.meta.changes) return (await eventByUpdate(db, e.update_key))!.id;
   return Number((r.meta as { last_row_id?: number }).last_row_id);
 }
 
@@ -116,6 +118,8 @@ export async function finish(db: D1Database, id: number, lease: string | undefin
   return (await db.prepare("UPDATE events SET status = ?, acked_at = ?, leased_until = NULL WHERE id = ? AND status = 'running' AND lease_id = ?").bind(status, now, id, lease).run()).meta.changes > 0;
 }
 export const getEvent = async (db: D1Database, id: number) => { const r = await db.prepare('SELECT * FROM events WHERE id = ?').bind(id).first<Record<string, unknown>>(); return r ? row(r) : null; };
+/** The event an update has already become, whatever its state. */
+export const eventByUpdate = async (db: D1Database, key: string) => { const r = await db.prepare('SELECT * FROM events WHERE update_key = ?').bind(key).first<Record<string, unknown>>(); return r ? row(r) : null; };
 
 /** /stop: a running turn of this session gets the flag (the heartbeat carries it); queued ones are dropped. Returns what was hit. */
 export async function requestStop(db: D1Database, userId: number, sessionId: string, now: number): Promise<{ running: number; dropped: number }> {

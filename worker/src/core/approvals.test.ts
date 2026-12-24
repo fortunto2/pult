@@ -225,7 +225,7 @@ test('core:0005 on a database with sends: rows and ids stay, and one queued befo
   await attach(r, 'gmail:1', mail({ task: { ref: 'dates', ball: 'ann' } }));
   const id = Number((await r.db.prepare("INSERT INTO draft_sends (user_id, item_id, account, draft_id, hash, to_addr, state, created_at, updated_at) VALUES (?, 'gmail:1', 'work', 'r-1', ?, 'Ann', 'sending', 1, 1)").bind(OWNER, 'a'.repeat(64)).run()).meta.last_row_id);
   await r.db.exec("CREATE TABLE _migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL); INSERT INTO _migrations SELECT 'core:0001_init', 1 UNION SELECT 'core:0002_cards', 1 UNION SELECT 'core:0003_lease_columns', 1 UNION SELECT 'core:0004_item_msgs', 1");
-  assert.deepEqual(await migrate(r.db, CORE_MIGRATIONS), ['core:0005_send_task']);
+  assert.deepEqual(await migrate(r.db, CORE_MIGRATIONS.slice(0, 5)), ['core:0005_send_task']);
   assert.deepEqual((await route(r, 'GET', `/owner/draft-send/${id}`)).body.task, { ref: 'dates', ball: 'ann' });
   await done(r, id, { state: 'sent' });
   assert.equal((await r.get('gmail:1')).state, 'done');
