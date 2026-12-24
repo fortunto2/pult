@@ -4,6 +4,8 @@ Semantic versions. A core change is made here first; a private layer bumps its s
 
 ## Unreleased
 
+## 0.8.0 (2026-12-24)
+
 - An answer that quotes a limit («you've hit your CI spending limit» in a mail) is an answer. `session-run` looked for the usage-limit sentence in every result, so such a turn was thrown away, the queue was paused and the turn was requeued with its try refunded, over and over. Only a run that failed, or left no result, can now be the usage limit, and the wording is `usage_limit.is_limit` for every caller.
 - Plugin hook `owner_text(ev, ctx, text)`: the owner's own typed message before Claude runs. A plugin can deliver it elsewhere (a chat that is open on the Mac) or choose which Claude session continues. Card jobs and buttons never reach it. `chat_answer(ctx, text)`: the last look at what a chat turn says (answer and live line), for a plugin's own wall.
 - An answer no longer waits for background work. `claude -p` prints its result and stays alive while a background task runs; `session-run` waited for the process, so at the workflow's `timeout_s` it threw a finished answer away and reported a timeout. Now a result goes to the chat 3 s after it appears if the process is still running, later results follow as their own messages, and a timeout after an answer is `done` plus one line saying the background work was stopped (`run.background_stopped`). A turn with no answer still fails as before.
