@@ -20,10 +20,10 @@ export function filesOf(m: TgMsg): { files: QEvent['files']; unsupported: string
   if (m.document) files.push({ file_id: m.document.file_id, kind: 'document', size: m.document.file_size, name: m.document.file_name, mime: m.document.mime_type });
   if (m.voice) files.push({ file_id: m.voice.file_id, kind: 'voice', size: m.voice.file_size, name: 'voice.ogg', mime: m.voice.mime_type ?? 'audio/ogg' });
   if (m.audio) files.push({ file_id: m.audio.file_id, kind: 'audio', size: m.audio.file_size, name: m.audio.file_name, mime: m.audio.mime_type });
-  // video was refused until 23.11.2026 («сделай чтоб видео поддерживались»): it goes as a file like the rest
+  // video goes as a file like the rest
   if (m.video) files.push({ file_id: m.video.file_id, kind: 'video', size: m.video.file_size, name: m.video.file_name ?? 'video.mp4', mime: m.video.mime_type ?? 'video/mp4' });
   if (m.video_note) files.push({ file_id: m.video_note.file_id, kind: 'video_note', size: m.video_note.file_size, name: 'video_note.mp4', mime: 'video/mp4' });
-  // a video the bot cannot download (over 20 MB) still sends its preview frame, so the session sees something («можно брать просто превью»)
+  // a video the bot cannot download (over 20 MB) still sends its preview frame, so the session sees something of it
   for (const v of [m.video, m.video_note]) {
     if (v && (v.file_size ?? 0) > MAX_FILE && v.thumbnail) files.push({ file_id: v.thumbnail.file_id, kind: 'video_preview', size: v.thumbnail.file_size, name: 'video_preview.jpg', mime: 'image/jpeg' });
   }
@@ -46,7 +46,7 @@ export async function inbound(env: { DB: D1Database }, m: Inbound, now: number, 
   await touch(env.DB, session.id, now);
   const text = m.text.trim();
   if (!text && !files.length) return { session, created, eventId: null, refusals, pauseLine: null };
-  // a reply to any earlier message carries that message: "this" in the reply means it (21.11.2026: «Деплой» on a reply arrived bare)
+  // a reply to any earlier message carries that message: a one-word reply says nothing about what "this" is
   const q = (m.quoted ?? '').trim().slice(0, 1500);
   const body = q ? `${text}\n\n${REPLIED_OPEN}\n${sealed(q)}\n${QUOTE_CLOSE}` : text;
   const eventId = await enqueue(env.DB, { user_id: m.userId, session_id: session.id, text: body, files, priority: 0, reply_to: m.messageId, update_key: m.updateKey }, now);

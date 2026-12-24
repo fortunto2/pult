@@ -1,5 +1,6 @@
 """check-public.sh and the pre-commit hook: what is scanned is what git would record, and what could not be scanned is not clean."""
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -210,3 +211,12 @@ def test_history_reads_binary_files_too(repo, body, locale):
         assert sh(repo, "git", "commit", "-qm", "edit").returncode == 0
     assert sh(repo, "scripts/check-public.sh", LC_ALL=locale).returncode == 0
     assert sh(repo, "scripts/check-public.sh", "--history", LC_ALL=locale).returncode == 1
+
+
+def test_code_and_docs_are_in_english():
+    """A Cyrillic letter outside a translation or a test string is a quotation: what the owner wrote in his chat does not belong in public code, only what the code does about it."""
+    root = SCRIPTS.parent
+    files = subprocess.run(["git", "ls-files", "-z", "--", "*.ts", "*.py", "*.sh", "*.mjs", "*.sql", "*.json", "*.txt", "*.md"], cwd=root, capture_output=True, text=True, check=True).stdout.split("\0")
+    checked = [f for f in files if f and "/locales/" not in f and not f.startswith("tests/") and not f.endswith(".test.ts") and (root / f).is_file()]
+    assert len(checked) > 50
+    assert [f for f in checked if re.search("[\u0400-\u04ff]", (root / f).read_text(encoding="utf-8"))] == []
