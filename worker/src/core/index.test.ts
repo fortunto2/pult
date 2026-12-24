@@ -118,3 +118,26 @@ test('a reply that cannot be looked up is refused out loud, never queued as a ch
   assert.equal(await eventsCount(e), 0);
   assert.equal(stub.calls.slice(before).filter(c => c.method === 'sendMessage').at(-1)?.body.text, 'could not queue it');
 });
+
+test('/open: the number on a button is the number of its card; a shifted button of an older list is refused, a right one works', async () => {
+  const e = env(), now = Date.now();
+  const post = (id: string, title: string, actions: string[]) => hit(e, '/items', { method: 'POST', key: 'run-key', body: JSON.stringify({ id, title, actions }) });
+  await post('b', 'Renew the pass', ['done', 'snooze_tomorrow']);
+  await post('a', 'Pick a date', ['snooze_tomorrow', 'drop']);
+  await e.DB.prepare("UPDATE items SET first_seen = first_seen + 5 WHERE id = 'a'").run();   // newest first: `a` is card 1
+  const u = update(OWNER, '/open');
+  await webhook(e, { ...u, message: { ...u.message, entities: [{ type: 'bot_command', offset: 0, length: 5 }] } });
+  const list = stub.calls.filter(c => c.method === 'sendMessage').at(-1)!.body;
+  assert.equal(list.text, '1. Pick a date\n2. Renew the pass');
+  assert.deepEqual(list.reply_markup.inline_keyboard.map((r: { text: string }[]) => r.map(b => b.text)), [['✓ 2', '💤 2']]);
+  const data = list.reply_markup.inline_keyboard[0][0].callback_data;
+  const press = async (label: string) => {
+    await webhook(e, { update_id: now, callback_query: { id: 'q', from: { id: OWNER, is_bot: false, first_name: 'x' }, chat_instance: 'c', data, message: { message_id: 9, date: 1, chat: { id: OWNER, type: 'private' }, text: list.text, reply_markup: { inline_keyboard: [[{ text: label, callback_data: data }]] } } } });
+    return stub.calls.filter(c => c.method === 'answerCallbackQuery').at(-1)!.body.text;
+  };
+  assert.match(await press('✓ 1'), /out of date/);   // what the previous version drew
+  const state = async () => (await e.DB.prepare("SELECT state FROM items WHERE id = 'b'").first<{ state: string }>())!.state;
+  assert.equal(await state(), 'shown');
+  assert.equal(await press('✓ 2'), 'done');
+  assert.equal(await state(), 'done');
+});
