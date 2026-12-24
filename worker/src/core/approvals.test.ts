@@ -786,6 +786,21 @@ test('a Yes that is being handled finds its question closed by a Cancel of the s
   assert.equal(await r.press(r.button(/^Yes, send/)), 'sending', 'a fresh question can be answered');
 });
 
+test('a Cancel leaves the Undo of another card about the same mail alone, and that card comes back without its question', async () => {
+  const { r } = await asked();
+  await r.post({ ...mailCard, id: 'gmail:2' });
+  await attach(r, 'gmail:2', mail());
+  const one = (await r.get('gmail:1')).short, two = (await r.get('gmail:2')).short;
+  await r.press(`v1:${two}:send_draft`);
+  await r.press(`v1:${two}:done`, T0 + 1000);
+  const undo = r.button(/Undo/);
+  assert.ok(undo.includes(two));
+  assert.equal(await r.press(`v1:${one}:sn`, T0 + 2000), 'cancelled');
+  await r.press(undo, T0 + 3000);
+  const back = await r.get('gmail:2');
+  assert.deepEqual([back.state !== 'done', (back.payload as any).draft_state.s], [true, 'ready']);
+});
+
 test('an Undo that has checked its card and then waits takes nothing back when the card was asked and answered again', async () => {
   const { db, post, press, button, get } = await setup();
   await post(ask([YES, NO]));

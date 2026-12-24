@@ -131,7 +131,7 @@ export async function tapSend(db: D1Database, item: Item, now: number): Promise<
 }
 
 /** Says «cancelled» only when this write closed the question and no other card has this very mail on its way or sent. The same mail may be asked about on another card, where a Yes is being handled at this moment:
- *  every open question about it is closed in the same batch, so that Yes finds none. */
+ *  every open question about it is closed in the same batch, so that Yes finds none. A closed card gets no log line: its Undo answers to the last one. */
 export const tapCancel = (db: D1Database, item: Item, now: number): Promise<Tap> => tapOn(db, item, async cur => {
   const ph = phaseOf(cur).s;
   if (!draftOf(cur) || ph !== 'confirm') return { toast: ph === 'sending' ? S.send_already_sending : ph === 'sent' ? S.send_already_sent : S.already_handled, render: false };
@@ -142,7 +142,7 @@ export const tapCancel = (db: D1Database, item: Item, now: number): Promise<Tap>
   const mail = [cur.user_id, cur.id, d.account, d.id, d.hash], ready: DraftState = { s: 'ready', at: now };
   const res = await db.batch([
     phaseStmt(db, cur, undefined, ready, {}, sent ? undefined : none),
-    db.prepare(`INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) SELECT user_id, id, ?, state, state, 'draft', 'confirm cancelled' FROM items WHERE (user_id = ? AND id = ? AND changes() > 0) OR (${others})`).bind(now, cur.user_id, cur.id, ...mail),
+    db.prepare(`INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) SELECT user_id, id, ?, state, state, 'draft', 'confirm cancelled' FROM items WHERE (user_id = ? AND id = ? AND changes() > 0) OR (state IN ('new','shown','snoozed') AND ${others})`).bind(now, cur.user_id, cur.id, ...mail),
     db.prepare(`UPDATE items SET ${setKeys(['draft_state'])}, rendered_hash = NULL WHERE ${others}`).bind(JSON.stringify(ready), ...mail),
   ]);
   return res[0].meta.changes ? { toast: sent ?? S.cancelled, render: true } : null;
