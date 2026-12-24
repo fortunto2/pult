@@ -119,6 +119,10 @@ def fetch_files(cfg: Cfg, sid: str, ev: dict) -> list[str]:
     return lines
 
 
+def left_out(n: int) -> str:
+    return f"; the owner's privacy filter left out {n} line(s)" if n else ""
+
+
 class Channel:
     def __init__(self, cfg: Cfg) -> None:
         self.cfg = cfg
@@ -134,7 +138,10 @@ class Channel:
         self.sid = r["id"]
         log(f"attached to session {self.sid}")
         if first and self.cfg.hello:
-            self.say(tr("channel.attached"))
+            try:
+                self.say(tr("channel.attached"))
+            except (ValueError, cfgmod.DenyFileMissing) as e:   # still attached: messages arrive, and every answer fails with this reason
+                log(str(e))
 
     def detach(self) -> None:
         if not self.sid:
@@ -145,8 +152,13 @@ class Channel:
         except (OSError, ValueError):
             log("detach failed; the worker releases the session itself after 60 s")
 
-    def say(self, text: str, **kw) -> dict:
-        return call(self.cfg, "POST", f"/sessions/{self.sid}/say", {"text": text, **kw})
+    def say(self, text: str, **kw) -> int:
+        """Post the text without the lines the wall matches; how many were left out. Nothing left, or a wall that cannot be loaded: an error, nothing is sent."""
+        kept, n = cfgmod.wall_text(text)
+        if n and not kept.strip():
+            raise ValueError("every line matches the owner's privacy filter, nothing was sent")
+        call(self.cfg, "POST", f"/sessions/{self.sid}/say", {"text": kept, **kw})
+        return n
 
     # --- the session calls this ---
     def tool_reply(self, a: dict) -> str:
@@ -154,25 +166,27 @@ class Channel:
         if not text:
             raise ValueError("text is empty")
         if a.get("progress"):
-            self.say(text, key="prog:live", fmt="plain", reply_to=self.last_msg)
+            n = self.say(text, key="prog:live", fmt="plain", reply_to=self.last_msg)
             self.progress_on = True
-            return "progress line shown"
-        self.say(text, reply_to=self.last_msg, loud=bool(a.get("loud")))
+            return "progress line shown" + left_out(n)
+        n = self.say(text, reply_to=self.last_msg, loud=bool(a.get("loud")))
         if self.progress_on:   # the answer landed: the live line goes
             try:
                 call(self.cfg, "POST", f"/sessions/{self.sid}/say", {"delete": True, "key": "prog:live"})
             except (OSError, ValueError):
                 pass
             self.progress_on = False
-        return "sent"
+        return "sent" + left_out(n)
 
     # --- Claude Code calls this when a tool-approval dialog opens ---
     def permission_request(self, p: dict) -> None:
-        text = (tr("channel.approve_head", tool=p.get("tool_name"), description=p.get("description"), preview=p.get("input_preview", ""))[:3000]
-                + tr("channel.approve_tail", id=p.get("request_id")))
+        head = tr("channel.approve_head", tool=p.get("tool_name"), description=p.get("description"), preview=p.get("input_preview", ""))
+        text = head[:3000] + tr("channel.approve_tail", id=p.get("request_id"))
         try:
+            if cfgmod.denied(head):   # half a command must not be approved: no id, so the phone cannot answer it
+                text = tr("channel.approve_hidden")
             self.say(text, fmt="plain", loud=True)
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, cfgmod.DenyFileMissing) as e:
             log(f"permission prompt not sent: {e}")
 
     # --- inbound ---

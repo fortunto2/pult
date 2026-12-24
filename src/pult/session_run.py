@@ -84,7 +84,23 @@ class Cfg:
         return plugins.apply_workflows(base)
 
 
+OUTGOING = re.compile(r"/sessions/[^/]+/(say|draft)")
+
+
+def wall(text: str, note: bool = True) -> str:
+    """The text without the lines the owner's deny file or a plugin's wall() matches, and one line saying so. A wall that cannot be loaded lets nothing through."""
+    try:
+        kept, n = cfgmod.wall_text(text)
+    except cfgmod.DenyFileMissing:
+        return tr("run.wall_missing") if note else ""
+    if not n:
+        return text
+    return "\n\n".join(p for p in (kept.strip(), tr("run.wall_dropped", n=n) if note else "") if p)
+
+
 def call(cfg: Cfg, method: str, path: str, body: dict | None = None, raw: bool = False):
+    if body and body.get("text") and OUTGOING.fullmatch(path):   # the one door to the chat, a plugin's ctx.call included; a live line needs no note
+        body = {**body, "text": wall(body["text"], note=path.endswith("/say"))}
     req = urllib.request.Request(f"{cfg.worker}{path}", method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Authorization": f"Bearer {cfg.key}", "Content-Type": "application/json", "User-Agent": UA})
     with urllib.request.urlopen(req, timeout=60) as r:
@@ -251,8 +267,8 @@ def split(text: str, n: int = MAX_MSG) -> list[str]:
 
 
 def say_parts(cfg: Cfg, sid: str, text: str, *, reply_to: int | None, loud: bool) -> None:
-    """One answer as messages: the first is the reply, only the last may ring."""
-    parts = split(text)
+    """One answer as messages: the first is the reply, only the last may ring. The wall looks at the whole answer: a cut may fall inside a name."""
+    parts = split(wall(text))
     for n, part in enumerate(parts):
         say(cfg, sid, part, reply_to=reply_to if n == 0 else None, loud=loud and n == len(parts) - 1)
 
@@ -308,8 +324,10 @@ def assistant_text(ev: dict) -> str:
 
 def draft_text(t: Turn, now: float) -> str:
     """What the draft shows: the tail of what the assistant has said, else the line about what it is doing; empty = the worker's placeholder."""
-    if t.text:
-        return t.text[-DRAFT_TAIL:]
+    if said := t.text:   # read once: the reader thread adds to it
+        if t.walled[0] != said:   # once per new block, not twenty times a second
+            t.walled = (said, wall(said, note=False))
+        return t.walled[1][-DRAFT_TAIL:]
     return tr("run.working_on", doing=t.doing, min=max(1, round((now - t.started) / 60))) if t.doing else ""
 
 
@@ -447,6 +465,7 @@ class Turn:
         self.result_at = 0.0
         self.offered: dict | None = None   # the last result handed to on_answer while the process was still running
         self.text = ""   # what the assistant has said so far (stream-json assistant text blocks), for the draft
+        self.walled = ("", "")   # (that text, the part of it the wall lets through)
         self.p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=lambda: setattr(self, "err", self.p.stderr.read()), daemon=True).start()
@@ -542,7 +561,7 @@ def run_turn(cfg: Cfg, ev: dict, sess: dict, argv: list[str], cwd: str, timeout_
 
 def put_detail(item_id: str, text: str) -> bool:
     """The trusted side fills the card: bot-item detail with the answer on stdin (the job itself has no write path to the bot)."""
-    p = subprocess.run([*cfgmod.script_argv("bot-item", "pult.items"), "detail", item_id], input=text[:3500], text=True, capture_output=True)
+    p = subprocess.run([*cfgmod.script_argv("bot-item", "pult.items"), "detail", item_id], input=wall(text)[:3500], text=True, capture_output=True)
     return p.returncode == 0
 
 

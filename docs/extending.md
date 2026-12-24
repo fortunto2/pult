@@ -128,7 +128,7 @@ without forking the scripts:
 
 | Hook | Used by | Does |
 |---|---|---|
-| `wall() -> list[re.Pattern]` | `bot-say`, `bot-item` | patterns an outgoing line or item must not match (added to `PULT_DENY_FILE`); raise `pult.paths.DenyFileMissing` when it cannot be loaded and every script refuses to send |
+| `wall() -> list[re.Pattern]` | `bot-say`, `bot-item`, `session-run`, `tg-channel` | patterns an outgoing line or item must not match (added to `PULT_DENY_FILE`), checked over the final text of every request, after the other hooks: a matching item is not written, a matching line of an answer, live line or detail is left out and the answer says how many; raise `pult.paths.DenyFileMissing` when it cannot be loaded and every script refuses to send |
 | `strings() -> dict` | everything the owner reads | replaces any key of `pult.i18n.DEFAULTS` (a translation, other wording); the worker has the same table |
 | `owner_text(ev, ctx, text) -> ActionResult \| None` | `session-run` | the owner's own typed message (voice as text, files listed) before Claude runs: a result means the plugin delivered it, `None` lets the turn run; it may set `ctx.sess["claude_session_id"]` and `ctx.cwd` first |
 | `chat_answer(ctx, text) -> str \| None` | `session-run` | the last look at what a chat turn says to the owner, answer and live line; `None` keeps the text |

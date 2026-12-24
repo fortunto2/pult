@@ -15,7 +15,7 @@
 
 Prints the Telegram message_id (0 when the worker has not shown the item yet). A text over the worker's limit is split into
 parts that lose nothing. Lines matching the wall (PULT_DENY_FILE and any plugin `wall()`) are dropped before anything is sent, and a wall
-that cannot be loaded refuses everything. --topic and --thread are accepted and ignored (one chat). --issue, --reply-to, --photo, --doc and
+that cannot be loaded refuses everything; a title, key or file name that matches refuses that message. --topic and --thread are accepted and ignored (one chat). --issue, --reply-to, --photo, --doc and
 --keyboard use the plain /say path. BOT_SAY_LEGACY=1 forces that path for everything; if the item path fails the text goes out that way: never lost.
 """
 import argparse
@@ -45,6 +45,7 @@ def key_text() -> str:
 
 
 def post(path: str, body: dict) -> dict:
+    cfg.check_outgoing(body, "bot-say")
     req = urllib.request.Request(f"{worker()}{path}", data=json.dumps(body).encode(), method="POST", headers={
         "Authorization": f"Bearer {key_text()}", "Content-Type": "application/json", "User-Agent": UA})
     with urllib.request.urlopen(req, timeout=30, context=CTX) as r:
@@ -146,12 +147,12 @@ def item_parts(text: str, key: str, kind: str) -> list[dict]:
 
 def roll_item(key: str, kind: str, data: dict, patterns: list | None = None) -> list[dict]:
     """A roll-up from FIELDS: {title, sections: [{h, items: [{b?, t, url?, label?}], fold?}], quote?}. The worker builds the message from payload.roll;
-    body is a plain-text twin for the log and the Mini App. Items the wall matches are dropped here, empty sections vanish."""
+    body is a plain-text twin for the log and the Mini App. Items the wall matches are dropped here, and so is a section whose heading it matches; empty sections vanish."""
     bad = lambda *tx: bool(patterns) and any(p.search(x) for x in tx if x for p in patterns)  # noqa: E731
     secs = []
     for sec in data.get("sections", []):
         items = [i for i in sec.get("items", []) if i.get("t") and not bad(i.get("t"), i.get("b"), i.get("url"), i.get("label"))]
-        if items:
+        if items and not bad(sec["h"]):
             secs.append({"h": sec["h"], "items": items, **({"fold": True} if sec.get("fold") else {})})
     quote = "\n".join(ln for ln in (data.get("quote") or "").splitlines() if not bad(ln)) or None
     title = str(data.get("title") or "").strip()[:300] or t("say.no_title")

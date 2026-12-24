@@ -180,3 +180,28 @@ def test_stdin_eof_detaches_and_exits(rig):
     c.p.stdin.close()
     assert c.p.wait(timeout=5) == 0
     assert "/sessions/live1/detach" in fake.paths()
+
+
+def test_the_wall_covers_the_live_session_and_a_hidden_command_cannot_be_approved(tmp_path, monkeypatch):
+    from pult import channel
+    from pult import paths as cfgmod
+
+    deny = tmp_path / "deny.txt"
+    deny.write_text("secretco\n")
+    monkeypatch.setenv("PULT_DENY_FILE", str(deny))
+    sent = []
+    monkeypatch.setattr(channel, "call", lambda cfg, m, p, b=None, raw=False: sent.append(b) or {"message_id": 1})
+    ch = channel.Channel(None)
+    ch.sid = "live1"
+    assert "left out 1 line" in ch.tool_reply({"text": "done\nmail to SecretCo sent"})
+    assert sent.pop()["text"] == "done"
+    with pytest.raises(ValueError):
+        ch.tool_reply({"text": "SecretCo"})
+    ch.permission_request({"request_id": "abcde", "tool_name": "Bash", "description": "copy", "input_preview": "x" * 3000 + "scp a secretco:"})
+    assert "abcde" not in sent[-1]["text"] and "terminal" in sent[-1]["text"]
+    deny.unlink()
+    n = len(sent)
+    with pytest.raises(cfgmod.DenyFileMissing):
+        ch.tool_reply({"text": "hello"})
+    ch.permission_request({"request_id": "abcde", "tool_name": "Bash"})
+    assert len(sent) == n

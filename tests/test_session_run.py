@@ -674,3 +674,50 @@ def test_the_mark_counts_only_at_the_start_of_a_plain_message(env):
     run([init(), result("ok")], event={"text": "what does [forwarded] mean?"})
     argv, _ = prompt_of(tmp)
     assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
+
+
+@pytest.fixture
+def deny(env, monkeypatch):
+    _, _, tmp = env
+    (tmp / "deny.txt").write_text("secret\\s?co\n")
+    monkeypatch.setenv("PULT_DENY_FILE", str(tmp / "deny.txt"))
+    return tmp / "deny.txt"
+
+
+def chat_texts(w):
+    return [c[2].get("text", "") for c in w.calls if c[1].endswith(("/say", "/draft"))]
+
+
+@pytest.mark.parametrize("mode", ["edit", "draft"])
+def test_an_answer_and_its_live_line_pass_the_wall(env, deny, monkeypatch, mode):
+    w, run, _ = env
+    monkeypatch.setenv("PULT_PROGRESS", mode)
+    monkeypatch.setenv("PULT_DRAFT_S", "0")
+    say = {"line": {"type": "assistant", "session_id": SID, "message": {"content": [{"type": "text", "text": "Reading SecretCo now\nand the rest"}]}}}
+    assert run([init(), tool("Read", file_path="/x/secretco.md"), {"sleep": 0.4}, say, {"sleep": 0.4}, result("Two mails.\nOne is from SecretCo.\nBoth can wait.")]) == 0
+    assert w.says()[-1]["text"] == "Two mails.\nBoth can wait.\n\n(lines left out by the privacy filter: 1)"
+    assert not [t for t in chat_texts(w) if "secretco" in t.lower()]
+    assert mode == "edit" or "and the rest" in chat_texts(w)
+
+
+def test_a_name_cut_by_the_message_limit_or_a_line_break_does_not_slip_through(env, deny):
+    w, run, _ = env
+    assert run([init(), result("Fine.\n" + "x" * (sr.MAX_MSG - 3) + "SecretCo")]) == 0
+    assert not [t for t in chat_texts(w) if "Co" in t or "Sec" in t]
+    assert sr.wall("Secret\nCo") == "(lines left out by the privacy filter: 2)"
+
+
+def test_a_filter_that_cannot_be_loaded_lets_no_answer_out_and_says_why(env, deny):
+    w, run, _ = env
+    deny.unlink()
+    assert run([init(), result("One is from SecretCo.")]) == 0
+    assert "privacy filter could not be loaded" in w.says()[-1]["text"]
+    assert not [t for t in chat_texts(w) if "One is" in t]
+    assert w.acks() == [{"status": "done"}]
+
+
+def test_a_detail_goes_into_the_card_without_the_denied_lines(env, deny, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(sr.subprocess, "run", lambda argv, **kw: seen.update(kw) or subprocess.CompletedProcess(argv, 0))
+    assert sr.put_detail("gmail:abc", "Amount 400\nFrom SecretCo")
+    assert seen["input"].startswith("Amount 400") and "SecretCo" not in seen["input"]

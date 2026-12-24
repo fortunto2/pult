@@ -25,7 +25,7 @@ A card may carry --do, --why, --cost (what to do, why, what it costs) and --verb
 --hold creates it hidden behind the «more» button; --direct reopens a chat the owner dismissed. Plugins add flags and subcommands (pult.hooks).
 Items are SILENT unless --loud. The same id with the same content creates nothing new; a closed item stays closed;
 changed content reopens it. `snooze` in --actions means the three snooze buttons (1 h, tomorrow, 3 days).
-Optional PULT_DENY_FILE: an item that matches one of its regexes is not written.
+Optional PULT_DENY_FILE: an item that matches one of its regexes, in any field, is not written; a matching reply draft or detail exits 1.
 """
 import argparse
 import hashlib
@@ -115,6 +115,8 @@ def put_body(kind: str, item_id: str, title: str, body: str = "", fix: str | Non
 
 
 def request(method: str, path: str, body: dict | None = None) -> dict | list:
+    if body is not None:   # every write of every subcommand, a plugin's own included, after the last hook has touched it
+        cfg.check_outgoing(body, "bot-item")
     try:
         return cfg.owner_request(method, path, body)
     except urllib.error.HTTPError as e:
@@ -324,7 +326,11 @@ def main(argv: list[str] | None = None) -> int:
                    else put_body(a.kind, a.id, a.title, body, a.fix, a.start, a.expires_in_min, a.loud))
         for patched in hooks.collect("item_payload", a.cmd, a, payload):
             payload = patched
-        r = request("POST", "/items", payload)
+        try:
+            r = request("POST", "/items", payload)
+        except cfg.Filtered:   # in a field the first look did not see (--why, --copy, --fix, a plugin's change)
+            print(f"{a.id}: filtered (deny file), nothing written")
+            return 0
         print(f"{r['id']}: {r['result']}, state {r['state']}, message {r['message_id']}")  # type: ignore[call-overload]
         for line in (x for lines in hooks.collect("item_after", a.cmd, a, r) for x in lines):
             print(line)

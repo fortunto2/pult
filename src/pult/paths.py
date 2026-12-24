@@ -10,7 +10,8 @@
     keys          a key is a file with one line. Owner scripts (bot-item, bot-say, tg-channel) read PULT_KEY_FILE,
                   else ~/.config/pult/run_key. The runner (pult-run, session-run) reads PULT_RUNNER_KEY_FILE,
                   else ~/.config/pult/runner_key, else run_key.
-    PULT_DENY_FILE  optional: regex lines (one per line). A line of output or an item that matches is dropped.
+    PULT_DENY_FILE  optional: regex lines (one per line). A line of output or an item that matches is dropped, in every script that writes to the
+                  worker (bot-say, bot-item, session-run, tg-channel): the check sits where the request is made, over the final text.
                   When the variable is set the file must exist: a missing file is a refusal, not an empty wall.
 """
 
@@ -139,8 +140,12 @@ def _file_patterns() -> list[re.Pattern]:
     st = p.stat()   # `bot-item seen` asks once per line: cached per (path, mtime, size), so an edit of the file is seen at once
     key = (str(p), st.st_mtime_ns, st.st_size)
     if key not in _DENY_CACHE:
+        try:
+            pats = [re.compile(ln.strip(), re.I) for ln in p.read_text().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+        except (OSError, ValueError, re.error) as e:   # unreadable, or a line that is not a regex: a wall with a hole is no wall
+            raise DenyFileMissing(f"PULT_DENY_FILE={f} cannot be loaded ({e}); refusing to run without the wall") from e
         _DENY_CACHE.clear()
-        _DENY_CACHE[key] = [re.compile(ln.strip(), re.I) for ln in p.read_text().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+        _DENY_CACHE[key] = pats
     return _DENY_CACHE[key]
 
 
@@ -155,6 +160,40 @@ def deny_patterns() -> list[re.Pattern]:
 def denied(*texts: str | None, patterns: list[re.Pattern] | None = None) -> bool:
     pats = deny_patterns() if patterns is None else patterns
     return any(p.search(t) for t in texts if t for p in pats)
+
+
+class Filtered(SystemExit):
+    """A request body that matches the wall was not sent. A SystemExit: a script that does not handle it stops with the line and exit code 1."""
+
+
+def check_outgoing(body: object, who: str) -> None:
+    """The last look at a request body: any string value in it, at any depth, must pass the wall. Files (`*_b64`) are not text and are not looked into."""
+    def strings(v: object):
+        if isinstance(v, str):
+            yield v
+        elif isinstance(v, dict):
+            for k, x in v.items():
+                if not str(k).endswith("_b64"):
+                    yield from strings(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                yield from strings(x)
+
+    try:
+        if denied(*strings(body)):
+            raise Filtered(f"{who}: filtered (deny file), nothing written")
+    except DenyFileMissing as e:   # fail closed
+        sys.exit(f"{who}: {e}")
+
+
+def wall_text(text: str) -> tuple[str, int]:
+    """(the text without the lines the wall matches, how many were left out). A match that spans lines leaves nothing. Raises DenyFileMissing."""
+    pats = deny_patterns()
+    lines = text.splitlines()
+    keep = [ln for ln in lines if not denied(ln, patterns=pats)]
+    if denied("\n".join(keep), patterns=pats):
+        keep = []
+    return ("\n".join(keep), len(lines) - len(keep)) if len(keep) < len(lines) else (text, 0)
 
 
 def ssl_context() -> ssl.SSLContext:

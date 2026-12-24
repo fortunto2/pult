@@ -274,3 +274,46 @@ def test_reopen_after_a_failed_run_still_works(monkeypatch, capsys):
     monkeypatch.setattr(bi, "request", lambda m, p, b=None: {"id": "c:1", "changed": True, "state": "new"})
     assert bi.main(["reopen", "c:1"]) == 0
     assert "c:1: new" in capsys.readouterr().out
+
+
+@pytest.fixture
+def wall(tmp_path, monkeypatch):
+    """A deny file with one name, and the requests that got past it."""
+    (tmp_path / "deny.txt").write_text("secretco\n")
+    monkeypatch.setenv("PULT_DENY_FILE", str(tmp_path / "deny.txt"))
+    sent = []
+    monkeypatch.setattr(bi.cfg, "owner_request", lambda m, p, b=None: sent.append(b) or {"id": "a", "result": "insert", "state": "shown", "message_id": 5, "changed": True})
+    return sent
+
+
+@pytest.mark.parametrize("argv", [
+    ["card", "--id", "a", "--title", "T", "--copy", "Dear SecretCo"],
+    ["card", "--id", "a", "--title", "T", "--why", "SecretCo waits"],
+    ["decision", "--id", "a", "--title", "T", "--answers", "SecretCo=yes,No=no"],
+    ["put", "--kind", "incident", "--id", "a", "--title", "T", "--fix", "ssh secretco"],
+])
+def test_a_denied_word_in_any_field_writes_nothing(wall, capsys, argv):
+    assert bi.main(argv) == 0
+    assert wall == [] and "filtered" in capsys.readouterr().out
+    assert bi.main([a.replace("SecretCo", "Acme").replace("secretco", "acme") for a in argv]) == 0 and len(wall) == 1
+
+
+@pytest.mark.parametrize("cmd", ["reply-draft", "detail"])
+def test_a_denied_reply_draft_or_detail_is_refused_with_an_exit_code(wall, monkeypatch, cmd):
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO("Hello SecretCo"))
+    with pytest.raises(SystemExit) as e:
+        bi.main([cmd, "a"])
+    assert "filtered" in str(e.value) and wall == []
+
+
+def test_what_a_plugin_adds_passes_the_wall_too(wall, monkeypatch, capsys):
+    monkeypatch.setattr(bi.hooks, "collect", lambda name, *a: [{**a[2], "payload": {"source_label": "SecretCo"}}] if name == "item_payload" else [])
+    assert bi.main(["decision", "--id", "a", "--title", "T"]) == 0
+    assert wall == [] and "filtered" in capsys.readouterr().out
+
+
+def test_a_deny_line_that_is_not_a_regex_refuses_every_write(wall, tmp_path):
+    (tmp_path / "deny.txt").write_text("secret(co\n")
+    with pytest.raises(SystemExit) as e:
+        bi.main(["decision", "--id", "a", "--title", "T"])
+    assert "cannot be loaded" in str(e.value) and wall == []

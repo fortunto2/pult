@@ -160,3 +160,38 @@ def test_an_unloadable_wall_refuses_to_send(monkeypatch, capsys):
         raise AssertionError("must exit")
     except SystemExit as e:
         assert "refusing" in str(e)
+
+
+def test_a_denied_heading_drops_its_section_and_a_denied_title_refuses(tmp_path, monkeypatch):
+    import io
+    import json
+
+    import pytest
+
+    (tmp_path / "deny.txt").write_text("acme\n")
+    monkeypatch.setenv("PULT_DENY_FILE", str(tmp_path / "deny.txt"))
+    monkeypatch.setenv("PULT_URL", "http://127.0.0.1:9")
+    sent = []
+
+    class Reply(io.BytesIO):
+        pass
+
+    def urlopen(req, **_):
+        sent.append(json.loads(req.data))
+        return Reply(b'{"message_id": 5}')
+
+    monkeypatch.setattr(bs.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(bs, "key_text", lambda: "k")
+    roll = {"title": "Inbox", "sections": [{"h": "Acme", "items": [{"t": "one"}]}, {"h": "Rest", "items": [{"t": "two"}]}]}
+
+    def run(argv, text):
+        monkeypatch.setattr("sys.stdin", io.StringIO(text))
+        return bs.main(argv)
+
+    assert run(["--roll", "--key", "k"], json.dumps(roll)) == 0
+    assert [s["h"] for s in sent[0]["payload"]["roll"]["sections"]] == ["Rest"] and "Acme" not in json.dumps(sent[0])
+    with pytest.raises(SystemExit, match="filtered"):
+        run(["--roll", "--key", "k"], json.dumps({**roll, "title": "Acme today"}))
+    with pytest.raises(SystemExit, match="filtered"):   # and it does not slip out through the fallback path
+        run(["--key", "acme-report"], "hello")
+    assert len(sent) == 1
