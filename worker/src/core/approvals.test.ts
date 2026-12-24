@@ -265,8 +265,11 @@ test('two accounts with the same provider draft id and content have two sends; a
   assert.notEqual(b, a);
   assert.deepEqual([(await row(a)).state, (await row(a)).account, (await row(b)).state, (await row(b)).account, (await row(b)).item_id, (await row(b)).draft_id], ['failed', 'work', 'queued', 'home', 'gmail:2', 'r-1']);
   await done(r, b, { state: 'failed', reason: 'no network' });
-  await confirm(r);
-  assert.equal(queued(r), b, 'the retry finds its own row again');
+  assert.equal((await row(b)).state, 'failed');
+  const jobs = r.events.length;
+  assert.equal(await confirm(r), 'sending');
+  assert.equal(r.events.length, jobs + 1, 'the retry is a job of its own');
+  assert.deepEqual([queued(r), (await row(b)).state], [b, 'queued'], 'and finds its own row again');
   await done(r, b, { state: 'sent' });
   assert.deepEqual([(await r.get('gmail:1')).state, (await r.get('gmail:2')).state], ['shown', 'done']);
 });
