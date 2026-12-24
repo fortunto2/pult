@@ -135,3 +135,39 @@ test('a Yes counts only while the message shows this question: an edit that fail
   assert.equal(await r.press(yes), 'sending', 'v1:<short>:sy_<hash12> itself is unchanged');
   assert.equal(r.events.length, 1);
 });
+
+const confirm = async (r: Rig, now = T0 + MIN) => { await r.press(r.button('✉️ Send'), now); return r.press(r.button(/^Yes, send/), now); };
+const queued = (r: Rig) => Number(r.events.at(-1)!.text.split(' ')[1]);
+const done = (r: Rig, row: number, body: unknown, now = T0 + 2 * MIN) => route(r, 'POST', `/owner/draft-send/${row}/done`, body, now);
+
+test('two accounts with the same provider draft id and content have two sends; a retry of one never touches the other', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail());
+  await confirm(r);
+  const a = queued(r);
+  await done(r, a, { state: 'failed', reason: 'no network' });
+  await r.post({ ...mailCard, id: 'gmail:2' });
+  await attach(r, 'gmail:2', mail({ account: 'home' }));
+  assert.equal(await confirm(r), 'sending');
+  const b = queued(r), row = async (id: number) => (await route(r, 'GET', `/owner/draft-send/${id}`)).body;
+  assert.notEqual(b, a);
+  assert.deepEqual([(await row(a)).state, (await row(a)).account, (await row(b)).state, (await row(b)).account, (await row(b)).item_id, (await row(b)).draft_id], ['failed', 'work', 'queued', 'home', 'gmail:2', 'r-1']);
+  await done(r, b, { state: 'failed', reason: 'no network' });
+  await confirm(r);
+  assert.equal(queued(r), b, 'the retry finds its own row again');
+  await done(r, b, { state: 'sent' });
+  assert.deepEqual([(await r.get('gmail:1')).state, (await r.get('gmail:2')).state], ['shown', 'done']);
+});
+
+test('the same draft confirmed from another card is one send, and its result closes the card it was confirmed on; a row from before the update is found', async () => {
+  const r = await setup(), d = mail();
+  await r.post({ ...mailCard, id: 'gmail:old' });
+  const old = Number((await r.db.prepare("INSERT INTO draft_sends (user_id, item_id, account, draft_id, hash, to_addr, state, created_at, updated_at) VALUES (?, 'gmail:old', 'work', 'r-1', ?, 'Ann', 'failed', 1, 1)").bind(OWNER, d.hash).run()).meta.last_row_id);
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', d);
+  await confirm(r);
+  assert.equal(queued(r), old);
+  await done(r, old, { state: 'sent' });
+  assert.deepEqual([(await r.get('gmail:old')).state, (await r.get('gmail:1')).state], ['shown', 'done']);
+});

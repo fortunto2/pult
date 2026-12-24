@@ -117,7 +117,14 @@ export async function tapCancel(db: D1Database, item: Item, now: number): Promis
   return { toast: S.cancelled, render: true };
 }
 
-/** Step 2 "Yes, send": the callback carries the first 12 hex of the hash shown on the card; the stored draft must still be that one. The row (UNIQUE draft_id+hash) is the idempotency key. */
+// The table's UNIQUE (draft_id, hash) knows no account, and SQLite cannot drop it without rebuilding the table. When another account's row holds the pair, this one is stored as
+// `<owner>/<account>/<id>` (a provider's id has no slash, see parseDraft); every read outside these two functions gets the provider's id back (plainId).
+const scopedId = (userId: number, d: DraftInfo) => `${userId}/${d.account}/${d.id}`;
+const plainId = (r: SendRow): SendRow => ({ ...r, draft_id: r.draft_id.slice(r.draft_id.lastIndexOf('/') + 1) });
+const ownSend = (db: D1Database, userId: number, d: DraftInfo) => db.prepare('SELECT id, state FROM draft_sends WHERE user_id = ? AND account = ? AND hash = ? AND draft_id IN (?, ?)')
+  .bind(userId, d.account, d.hash, d.id, scopedId(userId, d)).first<{ id: number; state: string }>();
+
+/** Step 2 "Yes, send": the callback carries the first 12 hex of the hash shown on the card; the stored draft must still be that one. The row is the idempotency key: one per owner, account, provider draft and content (ownSend). */
 export async function tapConfirm(db: D1Database, item: Item, hash12: string, now: number, tz: string, cap: number): Promise<Tap> {
   const d = draftOf(item), ph = phaseOf(item);
   if (!d || !['new', 'shown'].includes(item.state)) return { toast: NOT_NOW(), render: false };
@@ -128,7 +135,7 @@ export async function tapConfirm(db: D1Database, item: Item, hash12: string, now
     return { toast: S.send_confirm_expired, render: ph.s === 'confirm' };
   }
   if (d.hash.slice(0, 12) !== hash12) return { toast: S.send_card_changed, render: false };
-  const prev = await db.prepare('SELECT id, state, reason FROM draft_sends WHERE draft_id = ? AND hash = ?').bind(d.id, d.hash).first<{ id: number; state: string; reason: string | null }>();
+  const prev = await ownSend(db, item.user_id, d);
   if (prev && (prev.state === 'sent')) { await patch(db, item, undefined, { s: 'sent', at: now, to: d.to }, now, 'tap on a sent draft'); return { toast: S.send_already_sent, render: true }; }
   if (prev && (prev.state === 'queued' || prev.state === 'sending')) return { toast: S.send_already_sending, render: false };
   if ((await sendsToday(db, now, tz)) >= cap) {
@@ -137,12 +144,15 @@ export async function tapConfirm(db: D1Database, item: Item, hash12: string, now
   }
   let row: number;
   if (prev) {   // a failed or refused earlier try for the same draft and content (a Bcc removed since, a network error): the same row again, and the runner re-checks everything
-    const r = await db.prepare("UPDATE draft_sends SET state = 'queued', reason = NULL, updated_at = ? WHERE id = ? AND state IN ('failed','refused')").bind(now, prev.id).run();
+    const r = await db.prepare("UPDATE draft_sends SET state = 'queued', reason = NULL, item_id = ?, to_addr = ?, cc = ?, subject = ?, updated_at = ? WHERE id = ? AND state IN ('failed','refused')")
+      .bind(item.id, d.to, d.cc, d.subject, now, prev.id).run();   // the earlier try may have been from another card: this one is closed by the result
     if (!r.meta.changes) return { toast: S.already_running, render: false };
     row = prev.id;
   } else {
-    const r = await db.prepare("INSERT OR IGNORE INTO draft_sends (user_id, item_id, account, draft_id, hash, to_addr, cc, subject, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,'queued',?,?)")
-      .bind(item.user_id, item.id, d.account, d.id, d.hash, d.to, d.cc, d.subject, now, now).run();
+    const insert = (key: string) => db.prepare("INSERT OR IGNORE INTO draft_sends (user_id, item_id, account, draft_id, hash, to_addr, cc, subject, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,'queued',?,?)")
+      .bind(item.user_id, item.id, d.account, key, d.hash, d.to, d.cc, d.subject, now, now).run();
+    let r = await insert(d.id);
+    if (!r.meta.changes && !(await ownSend(db, item.user_id, d))) r = await insert(scopedId(item.user_id, d));   // the plain id is taken by another account's send
     if (!r.meta.changes) return { toast: S.already_running, render: false };   // a second tap raced this one
     row = Number(r.meta.last_row_id);
   }
@@ -151,7 +161,7 @@ export async function tapConfirm(db: D1Database, item: Item, hash12: string, now
 }
 
 export interface SendRow { id: number; user_id: number; item_id: string; account: string; draft_id: string; hash: string; to_addr: string; cc: string | null; subject: string | null; state: string; reason: string | null; gmail_id: string | null; event_id: number | null; created_at: number; updated_at: number; sent_at: number | null }
-export const getSend = (db: D1Database, id: number) => db.prepare('SELECT * FROM draft_sends WHERE id = ?').bind(id).first<SendRow>();
+export const getSend = async (db: D1Database, id: number): Promise<SendRow | null> => { const r = await db.prepare('SELECT * FROM draft_sends WHERE id = ?').bind(id).first<SendRow>(); return r && plainId(r); };
 
 /** The runner asks to start: queued -> sending (the state is on record BEFORE the Gmail call). `recover` when it was already sending (a crash between the call and the record). */
 export async function claimSend(db: D1Database, id: number, eventId: number | null, now: number): Promise<{ ok: boolean; state: string; recover?: boolean }> {
@@ -183,7 +193,7 @@ export async function finishSend(db: D1Database, id: number, b: { state?: string
 }
 
 export async function listSends(db: D1Database, limit = 30): Promise<SendRow[]> {
-  return (await db.prepare('SELECT * FROM draft_sends ORDER BY id DESC LIMIT ?').bind(Math.min(Math.max(limit, 1), 200)).all<SendRow>()).results;
+  return (await db.prepare('SELECT * FROM draft_sends ORDER BY id DESC LIMIT ?').bind(Math.min(Math.max(limit, 1), 200)).all<SendRow>()).results.map(plainId);
 }
 
 export const STALE_SEND_MS = 30 * 60e3;
