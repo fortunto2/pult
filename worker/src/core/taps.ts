@@ -36,7 +36,7 @@ export async function grammarTap(e: TapEnv, item: Item, action: string): Promise
   if (action === 'un') {
     const u = undone(item, await lastLog(db, item), now);
     if (!u) return { toast: S.tap_too_late, changed: false };
-    const payload = { ...((item.payload ?? {}) as Record<string, unknown>) }; delete payload.ui_undo; delete payload.ui_effort; delete payload.drop_reason;
+    const payload = { ...((item.payload ?? {}) as Record<string, unknown>) }; for (const k of ['ui_undo', 'ui_effort', 'drop_reason', 'answer', 'answer_label']) delete payload[k];
     const res = await db.batch([db.prepare("UPDATE items SET state = ?, snooze_until = NULL, closed_at = NULL, working = NULL, msg_state = CASE WHEN msg_state = 'collapsed' THEN 'live' ELSE msg_state END, payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ? AND state = ?")
       .bind(u.item.state, JSON.stringify(payload), item.user_id, item.id, item.state),
       db.prepare('INSERT INTO item_log (user_id, item_id, at, from_state, to_state, by, note) SELECT ?,?,?,?,?,?,? WHERE changes() > 0').bind(u.log.user_id, u.log.item_id, u.log.at, u.log.from_state, u.log.to_state, u.log.by, u.log.note)]);

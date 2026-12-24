@@ -304,8 +304,11 @@ export async function setUi(db: D1Database, item: Item, ui: Record<string, unkno
   const payload = { ...((item.payload ?? {}) as Record<string, unknown>), ...ui };
   await db.prepare('UPDATE items SET payload = ?, rendered_hash = NULL WHERE user_id = ? AND id = ?').bind(JSON.stringify(payload), item.user_id, item.id).run();
 }
-/** Recent drops, answers and effort answers of this user: a job turns them into check-ins and a mute list. */
+/** Recent drops, answers, snoozes and effort answers of this user, without those he took back: a job turns them into check-ins and a mute list. An undo takes back the last change of state before it. */
 export async function recentTaps(db: D1Database, userId: number, since: number): Promise<{ id: string; kind: string; at: number; note: string; title: string; source: string | null; urgency: string; payload: string | null }[]> {
   return (await db.prepare(`SELECT l.item_id AS id, i.kind AS kind, l.at AS at, l.note AS note, i.title AS title, i.source AS source, i.urgency AS urgency, i.payload AS payload FROM item_log l JOIN items i ON i.user_id = l.user_id AND i.id = l.item_id
-    WHERE l.user_id = ? AND l.at >= ? AND (l.note LIKE 'drop:%' OR l.note LIKE 'answer:%' OR l.note LIKE 'effort:%' OR l.note LIKE 'snooze:%') ORDER BY l.at LIMIT 500`).bind(userId, since).all()).results as never;
+    WHERE l.user_id = ? AND l.at >= ? AND (l.note LIKE 'drop:%' OR l.note LIKE 'answer:%' OR l.note LIKE 'effort:%' OR l.note LIKE 'snooze:%')
+      AND NOT EXISTS (SELECT 1 FROM item_log u WHERE u.user_id = l.user_id AND u.item_id = l.item_id AND u.n > l.n AND u.note = 'undo'
+        AND NOT EXISTS (SELECT 1 FROM item_log m WHERE m.user_id = l.user_id AND m.item_id = l.item_id AND m.n > l.n AND m.n < u.n AND m.from_state IS NOT m.to_state))
+    ORDER BY l.at LIMIT 500`).bind(userId, since).all()).results as never;
 }

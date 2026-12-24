@@ -9,7 +9,7 @@ import type { Env } from './env.ts';
 import { CORE_MIGRATIONS, migrate } from './migrations.ts';
 import type { ItemEvent } from './replies.ts';
 import { setProtected } from './protected.ts';
-import { getItem, itemLog } from './store.ts';
+import { getItem, itemLog, recentTaps } from './store.ts';
 import { fakeTg, makeDb, noSleep, type Call } from './testkit.ts';
 
 const OWNER = 111, TZ = 'UTC', T0 = Date.UTC(2026, 10, 19, 9, 0), MIN = 60e3;
@@ -118,6 +118,23 @@ test('a job that read the question before it was answered never puts its new que
   assert.deepEqual([other.result, other.state, other.title, other.payload.answer], ['reopen', 'shown', 'Delete the domain?', undefined], 'the new question is asked');
   const same = await run(ask([NO, YES]));   // the same content hash: only meta changed
   assert.deepEqual([same.result, same.state, same.payload.answer, same.payload.meta.answers], ['touch', 'done', 'yes', [YES, NO]], 'the answer stays with its own question');
+});
+
+test('an answer taken back with Undo is no answer: not on the card, not among the recent taps', async () => {
+  const { db, post, press, button, get } = await setup(), taps = async () => (await recentTaps(db, OWNER, 0)).map(x => x.note);
+  await post(ask([YES, NO]));
+  await press(button('Yes'));
+  assert.deepEqual(await taps(), ['answer:yes']);
+  await press(button(/Undo/));
+  const p = (await get('q:1')).payload as any;
+  assert.deepEqual([(await get('q:1')).state, p.answer, p.answer_label], ['shown', undefined, undefined]);
+  assert.deepEqual(await taps(), []);
+  await press(button('No'));
+  assert.equal(((await get('q:1')).payload as any).answer, 'no');
+  assert.deepEqual(await taps(), ['answer:no']);
+  await press(button(/Undo/));
+  await press(`v1:${(await get('q:1')).short}:dx`);   // each undo takes back one tap, a later one stands
+  assert.deepEqual(await taps(), ['drop:mute']);
 });
 
 test('a draft attached while a job re-posts the card is not lost', async () => {
