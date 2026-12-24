@@ -3,7 +3,7 @@
 import { ACTIONS } from './contract.ts';
 import { cards } from './cardconfig.ts';
 import { DEFAULT_SENDS_PER_DAY, draftOf, finishSend, phaseOf, tapCancel, tapConfirm, tapSend } from './drafts.ts';
-import { cardRev, digest14 } from './grammar.ts';
+import { cardRev, digest14, undoRev } from './grammar.ts';
 import { canReply, keyboard, renderKey, sendable, textIsCurrent, REVEAL, STALE, SNOOZE_BACK, SNOOZE_MENU } from './render.ts';
 import { eventByUpdate } from './queue.ts';
 import { reconcile } from './reconcile.ts';
@@ -43,7 +43,8 @@ export async function handleCallback(db: D1Database, tg: Tg, owner: number, q: {
     return text;
   }
   // An answer or a custom button is a position in a list the card may have replaced since. Without a revision (drawn before buttons had one) an answer proves nothing, a custom button only on a card that never changed.
-  const known = rev ? rev === cardRev(item) : !/^(?:a[0-2]|c[1-3])$/.test(action) || (action[0] === 'c' && await neverChanged(db, item));
+  // An Undo carries the closing tap it was drawn for.
+  const known = action === 'un' ? rev === undoRev(item) : rev ? rev === cardRev(item) : !/^(?:a[0-2]|c[1-3])$/.test(action) || (action[0] === 'c' && await neverChanged(db, item));
   if (!known) {
     const text = await answer(['done', 'dropped', 'expired'].includes(item.state) ? S.tap_closed : S.tap_outdated);
     await reconcile(db, tg, owner, now, tz, sleep);   // an open card gets its current text and buttons

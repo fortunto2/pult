@@ -6,7 +6,7 @@ import { cards, resetCards } from './cardconfig.ts';
 import { addActions } from './contract.ts';
 import type { Env } from './env.ts';
 import { confirmToken } from './drafts.ts';
-import { cardRev } from './grammar.ts';
+import { cardRev, undoRev } from './grammar.ts';
 import { CORE_MIGRATIONS, migrate } from './migrations.ts';
 import { enqueue } from './queue.ts';
 import { callbackData } from './render.ts';
@@ -165,8 +165,9 @@ test('a tap delivered again after it was taken back changes nothing, and neither
   const e = env();
   await api(e, '/items', { id: 'mail:1', title: 'Renew the domain?', actions: ['done', 'snooze_1h'], payload: { meta: { do: 'Decide', answers: [{ label: 'Yes', value: 'yes' }, { label: 'No', value: 'no' }] } } });
   const it = await now(e), a = (n: number) => callbackData(it.short, `a${n}`, cardRev(it)), state = async () => { const i = await now(e); return [i.state, (i.payload as any).answer]; };
-  const yes = press(900, 'q1', a(0)), undo = press(901, 'q2', callbackData(it.short, 'un'));
+  const un = async () => callbackData(it.short, 'un', undoRev(await now(e))), yes = press(900, 'q1', a(0));
   await hook(e, yes);
+  const undo = press(901, 'q2', await un());
   assert.deepEqual(await state(), ['done', 'yes']);
   await hook(e, undo);
   await hook(e, yes);
@@ -175,7 +176,7 @@ test('a tap delivered again after it was taken back changes nothing, and neither
   await hook(e, undo);
   await hook(e, yes);
   assert.deepEqual(await state(), ['done', 'no'], 'the final answer stands');
-  await hook(e, press(903, 'q4', callbackData(it.short, 'un')));
+  await hook(e, press(903, 'q4', await un()));
   const later = press(904, 'q5', callbackData(it.short, 'snooze_1h'));
   await hook(e, later);
   await e.DB.prepare("UPDATE items SET state = 'shown', snooze_until = NULL").run();   // it woke up
@@ -189,7 +190,7 @@ test('two deliveries of one answer at the same time, with an Undo between them, 
   const it = await now(e), yes = press(900, 'q1', callbackData(it.short, 'a0', cardRev(it))), batch = e.DB.batch.bind(e.DB);
   e.DB.batch = (async (l: never[]) => {   // the second delivery has read the open card and is about to write
     e.DB.batch = batch as never;
-    await hook(e, yes); await hook(e, press(901, 'q2', callbackData(it.short, 'un')));
+    await hook(e, yes); await hook(e, press(901, 'q2', callbackData(it.short, 'un', undoRev(await now(e)))));
     return batch(l);
   }) as never;
   await hook(e, yes);

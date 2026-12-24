@@ -23,25 +23,25 @@ def test_a_card_is_shown_pressed_and_collapsed(worker, mac_env):
     sent = worker.tg.of("sendMessage")[-1]
     assert "Reply to the vendor" in sent["text"] and sent["parse_mode"] == "HTML"
     labels = [b["text"] for row in sent["reply_markup"]["inline_keyboard"] for b in row]
-    assert {"✅ Done", "⏰ Later", "✖️ Not needed", "More", "↗ Open"} <= set(labels)
+    assert {"Done", "⏰ Later", "Not needed", "More", "↗ Open"} <= set(labels)
 
     again = run("bot-item", "card", "--id", "mail:int-1", "--title", "Reply to the vendor", "--body", "They asked for a date.", "--link", "https://example.com/t/1", "--do", "Reply to the vendor", "--why", "they wait on us")
     assert "touch" in again.stdout, "the same content creates nothing new"
 
     short = json.loads(run("bot-item", "get", "mail:int-1").stdout)  # public view hides `short`: read it from the keyboard
     assert short["state"] == "shown"
-    data = next(b["callback_data"] for row in sent["reply_markup"]["inline_keyboard"] for b in row if b["text"] == "✅ Done")
+    data = next(b["callback_data"] for row in sent["reply_markup"]["inline_keyboard"] for b in row if b["text"] == "Done")
     _, short_id, action = data.split(":")
     assert worker.press(short_id, action) == 200
     assert json.loads(run("bot-item", "get", "mail:int-1").stdout)["state"] == "done"
     collapsed = worker.tg.of("editMessageText")[-1]
     assert collapsed["text"].startswith("✓ done: Reply to the vendor")
-    assert collapsed["reply_markup"] == {"inline_keyboard": []}
+    assert [b["text"] for row in collapsed["reply_markup"]["inline_keyboard"] for b in row] == ["↩︎ Undo"], "for a minute"
 
 
 def test_a_stranger_pressing_the_owner_s_button_changes_nothing(worker, mac_env):
     run("bot-item", "card", "--id", "mail:int-2", "--title", "Private card")
-    data = next(b["callback_data"] for row in worker.tg.of("sendMessage")[-1]["reply_markup"]["inline_keyboard"] for b in row if b["text"] == "✅ Done")
+    data = next(b["callback_data"] for row in worker.tg.of("sendMessage")[-1]["reply_markup"]["inline_keyboard"] for b in row if b["text"] == "Done")
     _, short_id, action = data.split(":")
     def calls():
         return [m for m, _ in worker.tg.calls if m != "getMe"]   # grammY asks getMe on a cold start; that is not an answer

@@ -93,11 +93,13 @@ export function decisionRows(item: Item, menu: Menu, extras: GButton[], ctx: Gra
   return [[t(verbOf(item), 'done', hot), later, drop], extras.slice(0, 3)].filter(r => r.length);
 }
 
+/** Which closing tap an Undo belongs to: each sets its own `ui_undo`, so an Undo delivered late never takes back the tap after it. */
+export const undoRev = (item: Item): string => digest14(`undo ${(item.payload as { ui_undo?: number } | null)?.ui_undo ?? ''}`);
 /** The collapsed line's buttons: undo for a minute, and for a card whose cost was unknown the effort question for two (stored for the mirror). */
 export function afterRows(item: Item, now: number): GButton[][] {
   const p = (item.payload ?? {}) as { ui_undo?: number; ui_effort?: number; effort?: number };
   const rows: GButton[][] = [];
-  if (p.ui_undo && p.ui_undo > now) rows.push([{ text: S.undo_btn, callback_data: cb(item.short, 'un') }]);
+  if (p.ui_undo && p.ui_undo > now) rows.push([{ text: S.undo_btn, callback_data: cb(item.short, 'un', undoRev(item)) }]);
   if (p.ui_effort && p.ui_effort > now && !p.effort) rows.push(EFFORT.map(([c, l]) => ({ text: S[l], callback_data: cb(item.short, c) })));
   return rows;
 }

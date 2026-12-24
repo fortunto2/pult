@@ -178,9 +178,9 @@ function draftCard(item: Item, now: number, tz: string): View {
   const full = cardView(item, now, tz);
   return fits(full) ? full : cardView({ ...item, body: S.card_text_hidden, payload: { ...(item.payload as object), detail: undefined } }, now, tz);
 }
-/** The confirm question shows the whole draft in one message: the condition for offering and accepting a send. */
+/** The confirm question shows the whole draft in one message, with no part of it in messages after the card (`more`: nobody knows that those arrived): the condition for offering and accepting a send. */
 export const sendable = (item: Item, now: number, tz: string): boolean =>
-  item.kind === 'decision' && !!draftOf(item) && fits(draftCard({ ...item, payload: { ...(item.payload as object), draft_state: { s: 'confirm', at: now } } }, now, tz));
+  item.kind === 'decision' && draftOf(item)?.more === 0 && fits(draftCard({ ...item, payload: { ...(item.payload as object), draft_state: { s: 'confirm', at: now } } }, now, tz));
 
 function liveView(item: Item, now: number, tz: string): View {
   if (item.kind !== 'decision' || !draftOf(item)) return cardView(item, now, tz);

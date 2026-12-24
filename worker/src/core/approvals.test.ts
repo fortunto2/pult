@@ -10,7 +10,8 @@ import { hourly } from './hourly.ts';
 import { CORE_MIGRATIONS, migrate } from './migrations.ts';
 import type { ItemEvent } from './replies.ts';
 import { setProtected } from './protected.ts';
-import { expireStaleSends } from './drafts.ts';
+import { attachDraft, attachReply, claimSend, expireStaleSends } from './drafts.ts';
+import { enqueue, pull } from './queue.ts';
 import { getItem, itemLog, recentTaps, setDetail } from './store.ts';
 import { fakeTg, makeDb, noSleep, type Call } from './testkit.ts';
 
@@ -595,7 +596,7 @@ test('a note written on the card from an older read does not bring an answered q
   const { r, yes } = await asked(), read = await r.get('gmail:1');
   await r.press(yes);
   await setDetail(r.db, read, 'more about it', T0 + 2 * MIN, 'job');
-  await route(r, 'POST', '/items/gmail%3A1/reply-draft', { text: 'Hi', hash: 'c'.repeat(64) });
+  await attachReply(r.db, read, { text: 'Hi', hash: 'c'.repeat(64), at: T0 }, T0 + 2 * MIN);
   const p = (await r.get('gmail:1')).payload as any;
   assert.deepEqual([p.draft_state.s, p.detail, p.reply.text], ['sending', 'more about it', 'Hi']);
 });
@@ -648,7 +649,73 @@ test('an answer is not reported under the question that replaced it; the answer 
   await press(button('Yes'));
   assert.deepEqual(await taps(), [['answer:yes', 'Renew the domain?']]);
   await post(ask([YES, NO], 'Delete the domain?'), T0 + 2 * MIN);
-  assert.deepEqual(await taps(), []);
+  assert.deepEqual(await taps(), [['answer:yes', '']], 'the answer is kept, the title is not its own any more');
+  assert.deepEqual((await recentTaps(db, OWNER, 0)).map(x => [x.payload, x.superseded]), [[null, 1]]);
   await press(button('No'), T0 + 3 * MIN);
-  assert.deepEqual(await taps(), [['answer:no', 'Delete the domain?']]);
+  assert.deepEqual(await taps(), [['answer:yes', ''], ['answer:no', 'Delete the domain?']]);
+});
+
+test('an Undo that arrives after the card was reopened and answered again takes nothing back', async () => {
+  const { post, press, button, get } = await setup();
+  await post(ask([YES, NO]));
+  await press(button('Yes'));
+  const late = button(/Undo/);   // its first delivery was lost before anything was written
+  await press(late, T0 + MIN + 1000);
+  await press(button('No'), T0 + MIN + 2000);
+  assert.match(String(await press(late, T0 + MIN + 3000)), /already closed/);
+  assert.match(String(await press(`v1:${(await get('q:1')).short}:un`, T0 + MIN + 3000)), /already closed/, 'the format before');
+  assert.equal(((await get('q:1')).payload as any).answer, 'no');
+  await press(button(/Undo/), T0 + MIN + 4000);
+  assert.equal((await get('q:1')).state, 'shown', 'its own Undo works');
+});
+
+test('Cancel never says «cancelled» about a mail that is on its way from another card', async () => {
+  for (const early of [true, false]) {
+    const { r, yes } = await asked();
+    await r.post({ ...mailCard, id: 'gmail:2' });
+    await attach(r, 'gmail:2', mail());
+    await r.press(`v1:${(await r.get('gmail:2')).short}:send_draft`);
+    const no = r.button('Cancel');
+    assert.ok(no.includes((await r.get('gmail:2')).short));
+    if (early) await r.press(yes); else before(r, () => r.press(yes));
+    assert.equal(await r.press(no), 'already sending');
+    assert.deepEqual([r.events.length, ((await r.get('gmail:2')).payload as any).draft_state.s], [1, 'ready']);
+  }
+});
+
+test('a draft that goes on in other messages has no Send, and an open question about one is refused', async () => {
+  const r = await setup();
+  await r.post(mailCard);
+  await attach(r, 'gmail:1', mail({ more: 1 }));
+  assert.ok(!r.shown().some(k => /Send/.test(k.text)));
+  assert.match(lastText(r), /^<b>⚠️ the draft does not fit/);
+  assert.match(String(await r.press(`v1:${(await r.get('gmail:1')).short}:send_draft`)), /does not fit/);
+  const b = await asked();
+  await b.r.db.prepare("UPDATE items SET payload = json_set(payload, '$.draft.more', 1)").run();   // asked by the version before
+  assert.match(String(await b.r.press(b.yes)), /does not fit/);
+  assert.equal(b.r.events.length, 0);
+});
+
+test('a send with two jobs is run by one at a time; the other takes over only when the first is gone', async () => {
+  const { r, yes } = await asked();
+  await r.press(yes);
+  const id = queued(r), job = (s: string) => enqueue(r.db, { user_id: OWNER, session_id: s, text: `send_draft ${id}`, priority: 1, action: 'send_draft' }, T0);
+  const [one, two] = [await job('s1'), await job('s2')];
+  for (const n of [one, two]) assert.equal((await pull(r.db, 'interactive', T0 + MIN))!.id, n);
+  assert.deepEqual(await claimSend(r.db, id, one, T0 + MIN), { ok: true, state: 'sending' });
+  assert.deepEqual(await claimSend(r.db, id, two, T0 + MIN), { ok: false, state: 'sending' });
+  assert.deepEqual(await claimSend(r.db, id, one, T0 + MIN), { ok: true, state: 'sending', recover: true }, 'the same job asks again');
+  await r.db.prepare("UPDATE events SET status = 'failed' WHERE id = ?").bind(one).run();
+  assert.deepEqual(await claimSend(r.db, id, two, T0 + MIN), { ok: true, state: 'sending', recover: true });
+});
+
+test('a send that ends on a closed card never marks a draft attached in the same moment, and a closed card takes no draft', async () => {
+  const { r, yes } = await asked(), open = await r.get('gmail:1');
+  await r.press(yes);
+  await r.press(`v1:${open.short}:done`);
+  before(r, () => r.db.prepare("UPDATE items SET payload = json_set(payload, '$.draft.id', 'r-2', '$.draft_state', json('{\"s\":\"ready\",\"at\":1}'))").run());   // a job of the version before
+  await done(r, queued(r), { state: 'sent' });
+  assert.deepEqual([(await carried(r)).draft.id, (await carried(r)).s], ['r-2', 'ready']);
+  assert.equal((await attachDraft(r.db, open, mail({ id: 'r-3' }) as never, T0 + 3 * MIN)).ok, false);
+  assert.equal((await carried(r)).draft.id, 'r-2');
 });

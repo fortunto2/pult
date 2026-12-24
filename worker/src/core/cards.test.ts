@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { parseIncoming } from './api.ts';
 import { handleCallback } from './callbacks.ts';
 import { replyEvent, type ItemEvent } from './replies.ts';
+import { undoRev } from './grammar.ts';
 import { callbackData } from './render.ts';
 import { reconcile } from './reconcile.ts';
 import { CORE_MIGRATIONS, statements } from './migrations.ts';
@@ -26,7 +27,7 @@ test('Done closes the card and collapses its message; a second press says it is 
   assert.equal((await getItem(db, OWNER, 'mail:1'))!.state, 'done');
   const edit = tg.calls.filter(c => c.op === 'edit').at(-1)!;
   assert.match(edit.plain!, /^✓ done:/);
-  assert.deepEqual(edit.markup, { inline_keyboard: [[{ text: '↩︎ Undo', callback_data: callbackData(short, 'un') }]] });   // the grammar leaves one minute of undo
+  assert.deepEqual(edit.markup, { inline_keyboard: [[{ text: '↩︎ Undo', callback_data: callbackData(short, 'un', undoRev((await getItem(db, OWNER, 'mail:1'))!)) }]] });   // the grammar leaves one minute of undo
   assert.equal(await press(db, tg, short, 'done'), 'already closed');
 });
 
