@@ -38,7 +38,7 @@ export type PanelRow = { title: string; sub?: string; badge?: string; focus?: st
 export type PanelData = { rows: PanelRow[] } | { kv: [string, string][] } | { text: string };
 export interface Panel<X = object> { id: string; title: string; data(ctx: AppCtx<X>): Promise<PanelData> }
 
-/** An owner's private-chat message that no slash command took. `reply` quotes the message by default. */
+/** An owner's private-chat message that no slash command took. A forwarded one is never a command and always comes here, also when its text starts with a slash: somebody else wrote it, so look at `forwarded` before acting on `text`. `reply` quotes the message by default. */
 export interface MessageCtx<X = object> extends AppCtx<X> {
   message: Message; text: string /* text or caption */; forwarded: boolean; replyToMessageId?: number;
   reply(text: string, o?: { markup?: Markup; replyTo?: number | null; silent?: boolean }): Promise<number | undefined>;

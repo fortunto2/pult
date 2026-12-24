@@ -71,7 +71,7 @@ export default createApp<MyEnv>({ extensions: [crm] });     // Env of the whole 
 | `scheduled` | `(ctx, ev) => Promise<void>` | after the core's hourly sweep on every cron trigger; check `ev.cron` if you have several |
 | `panels` | `[{ id, title, data(ctx) }]` | a Mini App tab. `data` returns `{ rows }`, `{ kv }` or `{ text }` and the page renders it with `textContent`: no script of yours reaches the app |
 | `fence` | `(ctx, update) => boolean` | runs first for every update (after the stop-button handler); `true` drops it silently: business connections, bot senders, an experiment fence |
-| `ownerMessage` | `(c) => Promise<boolean>` | the owner's plain private message before it becomes a turn: claim intake, a rest mode, a relayed answer, a reply-keyboard button's text. `c.text`, `c.message`, `c.forwarded`, `c.reply(text, { markup, replyTo, silent })`, `c.react(emoji)`. `true` = handled, nothing is queued |
+| `ownerMessage` | `(c) => Promise<boolean>` | the owner's plain private message before it becomes a turn: claim intake, a rest mode, a relayed answer, a reply-keyboard button's text. `c.text`, `c.message`, `c.forwarded` (somebody else's words, never a command, also when they start with a slash), `c.reply(text, { markup, replyTo, silent })`, `c.react(emoji)`. `true` = handled, nothing is queued |
 | `outsiders` | `(ctx, update) => Promise<boolean>` | every update that is not the owner's private chat: a member's message or **callback press**, a group message, the owner writing in a group. The family seam; sees the raw update, answers through `ctx.api` |
 | `help` | string | a line appended to `/help` |
 

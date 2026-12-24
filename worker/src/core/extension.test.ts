@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { createApp } from './app.ts';
 import { CORE_MIGRATIONS, migrate } from './migrations.ts';
+import { writeEnabled } from './miniapp/api.ts';
 import { makeDb } from './testkit.ts';
 import type { Extension } from './extension.ts';
 
@@ -67,4 +68,27 @@ test('outsiders: an extension may claim a non-owner update; unclaimed ones are s
   assert.equal((await send(42, 'owner text')).status, 200);
   assert.deepEqual(seen, [43, 43], 'only non-owners are offered, the owner never is');
   assert.equal((await db.prepare('SELECT COUNT(*) n FROM events').first<{ n: number }>())?.n, 1, 'only the owner\'s message became an event');
+});
+
+test('a forwarded message reaches no command, core, extension or override, and becomes a restricted run; the same text typed by the owner is the command', async () => {
+  const ran: string[] = [], offered: [string, boolean][] = [];
+  const app = createApp({ extensions: [{ name: 'cmds', ownerMessage: async c => { offered.push([c.text, c.forwarded]); return false; },
+    commands: [{ name: 'hello', description: 'd', run: async () => { ran.push('hello'); } }, { name: 'status', description: 'd', override: true, run: async () => { ran.push('status'); } }] }] });
+  const db = makeDb(), env = { CHAT_ID: '42', TELEGRAM_BOT_TOKEN: '1:t', TG_SECRET: 's', RUN_KEY: 'k', DB: db, TELEGRAM_API_ROOT: stub.root };
+  let id = 0;
+  const send = async (text: string, more: object = {}) => {
+    id++;
+    const message = { message_id: id, date: 1, chat: { id: 42, type: 'private' }, from: { id: 42, is_bot: false, first_name: 'x' }, text, entities: [{ type: 'bot_command', offset: 0, length: text.split(' ')[0].length }], ...more };
+    assert.equal((await app.fetch(new Request('https://w.test/tg', { method: 'POST', headers: { 'content-type': 'application/json', 'X-Telegram-Bot-Api-Secret-Token': 's' }, body: JSON.stringify({ update_id: id, message }) }), env)).status, 200);
+  };
+  const texts = ['/appwrite on', '/new plans', '/stop', '/open', '/start', '/hello', '/status'], before = stub.calls.length;
+  for (const x of texts) await send(x, { forward_origin: { type: 'hidden_user', sender_user_name: 'someone', date: 1 } });
+  assert.deepEqual(ran, []);
+  assert.equal(await writeEnabled(db), false);
+  assert.ok(!stub.calls.slice(before).some(c => c.method === 'sendMessage'), 'no command answered');
+  assert.deepEqual(offered, texts.map(x => [x, true]));
+  const { results } = await db.prepare('SELECT text, action, item_id FROM events ORDER BY id').all<{ text: string; action: string; item_id: string }>();
+  assert.deepEqual(results.map(r => [r.text, r.action, r.item_id]), texts.map(x => [`[forwarded] ${x}`, 'ask', '']));
+  for (const x of ['/appwrite on', '/hello', '/status']) await send(x);
+  assert.deepEqual([await writeEnabled(db), ran], [true, ['hello', 'status']]);
 });

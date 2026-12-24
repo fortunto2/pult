@@ -1,6 +1,6 @@
 // createApp({ extensions }): the whole worker as a library. The core's own src/index.ts is createApp({ extensions: [] }); a private layer calls it with its extensions
 // and gets the same worker plus whatever they add (see extension.ts and docs/extending.md).
-import { type Api, Bot, type Context, webhookCallback } from 'grammy';
+import { type Api, Bot, type Context, type Filter, webhookCallback } from 'grammy';
 import type { UserFromGetMe } from 'grammy/types';
 import { configureCards, type CardConfig } from './cardconfig.ts';
 import { itemsRoute } from './api.ts';
@@ -141,6 +141,7 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
       }
       await next();
     });
+    b.on('message:forward_origin', onMessage);   // before every command, an extension's included: a forwarded /appwrite is somebody else's text, not his order
     const runCommand = (c: NonNullable<Extension<X>['commands']>[number]) => async (ctx: Context) => {
       const base = ctxOf(env, ctx.api, Date.now(), tz);
       await c.run({ ...base, args: String(ctx.match ?? ''), replyToMessageId: ctx.message?.reply_to_message?.message_id,
@@ -201,7 +202,8 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
         now, tz, undefined, async e => { await queueCard(ctx, e, 1, now, nth++ ? `${key}:${nth}` : key); }, { sendCap: sendCap(env), updateKey: key });
     });
     // His message is a turn in a session (reply > the target he chose today > the day's main), queued for the runner.
-    b.on('message', async ctx => {
+    b.on('message', onMessage);
+    async function onMessage(ctx: Filter<Context, 'message'>): Promise<void> {
       const m = ctx.message, now = Date.now();
       if (ctx.chat.type !== 'private') return;
       const msgCtx: MessageCtx<X> = { ...ctxOf(env, ctx.api, now, tz), message: m, text: m.text ?? m.caption ?? '', forwarded: !!m.forward_origin, replyToMessageId: m.reply_to_message?.message_id,
@@ -228,7 +230,7 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
       await ctx.react('👀').catch(() => undefined);
       const lines = [...(o?.refusals ?? []), ...(o?.pauseLine ? [o.pauseLine] : [])];
       if (lines.length) await ctx.reply(lines.join('\n'), { reply_parameters: { message_id: m.message_id } }).catch(() => undefined);
-    });
+    }
   }
 
   const onAckOf = (ctx: AppCtx<X>) => async (ev: QEvent, ack: Parameters<NonNullable<NonNullable<Extension<X>['queueActions']>[string]['onAck']>>[2]) => {
