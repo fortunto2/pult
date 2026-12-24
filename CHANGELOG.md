@@ -27,6 +27,7 @@ Semantic versions. A core change is made here first; a private layer bumps its s
 - A plugin's `chat_answer` that removes every line is obeyed. It returned `""`, `session-run` took that for «no opinion» and sent the original answer with everything the plugin had just removed. Only `None` keeps the text now, as documented; for `""` the owner reads «(empty answer)».
 - `check-public.sh` judges each e-mail address on its own. A fine one (`example.com`, a noreply) excused its whole line, so a private address or a token next to it passed the pre-commit hook, the tree scan and `--history`. `make release` can now stop on such a line in an older commit.
 - `check-public.sh` refuses (exit 2) when your personal pattern list is there and cannot be read: no permission, a dangling link, a directory. It used to print an error and go on to «clean» with the generic rules only. No list at all is still a warning.
+- `check-public.sh --staged` reads the raw blobs of the index. It checked them out, which runs the smudge filters of `.gitattributes`, so a value such a filter masks was hidden from the hook and recorded by the commit.
 
 ## 0.8.0 (2026-12-24)
 

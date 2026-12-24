@@ -46,14 +46,18 @@ KNOWN_AUTHOR_SLIPS='^(commit )?(21900ef|64eb711) '
 SKIP='^scripts/(scrub-allow\.txt|check-public\.sh)$|(^|/)(node_modules|\.venv|_work)/|(^|/)(package-lock\.json|uv\.lock)$|\.(png|jpg|ico|woff2?)$'
 # The scanned files live under ROOT, their NUL-delimited names in $TMP/files. For --staged ROOT is a copy of the index (a symlink as its target text),
 # so a value that is staged but already gone from the working copy is seen, and an allow line that is not staged does not count.
+# The blobs are copied raw: a checkout would run the smudge filters of .gitattributes, and what a filter hides is still in the commit.
 ROOT=.
 if [ "$STAGED" = 1 ]; then
   ROOT="$TMP/index"
   git ls-files -s -z > "$TMP/entries" || fail "cannot list the index"
-  while IFS= read -r -d '' f; do
-    case "$f" in 160000*) ;; *) printf '%s\0' "${f#*$'\t'}" ;; esac   # a submodule entry is a commit id, not a file
+  while IFS= read -r -d '' f; do   # <mode> <object id> <stage>TAB<path>
+    case "$f" in 160000*) continue ;; esac   # a submodule entry is a commit id, not a file
+    oid="${f#* }"; oid="${oid%% *}"; f="${f#*$'\t'}"; to="$ROOT/$f"
+    [ -e "$to" ] && fail "two staged files share one name on this disk: $f"
+    mkdir -p "${to%/*}" && git cat-file blob "$oid" > "$to" || fail "cannot read the index"
+    printf '%s\0' "$f"
   done < "$TMP/entries" > "$TMP/names"
-  git -c core.symlinks=false -c core.autocrlf=false checkout-index -z --stdin --prefix="$ROOT/" < "$TMP/names" || fail "cannot read the index"
 else
   git ls-files -co --exclude-standard -z > "$TMP/entries" || fail "cannot list the files"
   while IFS= read -r -d '' f; do [ -f "$f" ] && printf '%s\0' "$f"; done < "$TMP/entries" > "$TMP/names"   # tracked but deleted here: nothing to read

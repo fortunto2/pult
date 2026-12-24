@@ -75,6 +75,25 @@ def test_no_file_name_hides_a_file(repo, name, mode):
     assert sh(repo, "scripts/check-public.sh", *mode).returncode == 1
 
 
+def test_a_checkout_filter_does_not_hide_what_the_commit_records(repo):
+    sh(repo, "git", "config", "filter.mask.smudge", "sed s/Zanzibar/hidden/")
+    sh(repo, "git", "config", "filter.mask.clean", "cat")
+    (repo / ".gitattributes").write_text("*.txt filter=mask\n")
+    (repo / "a\tb.txt").write_text(f"{SECRET}\n")   # a tab in the name: `git ls-files -s` separates the path with one
+    sh(repo, "git", "add", "-A")
+    r = sh(repo, "git", "commit", "-qm", "two")
+    assert r.returncode != 0 and commits(repo) == 1
+    assert "personal: a\tb.txt:1:" in r.stdout + r.stderr
+
+
+def test_two_staged_names_that_are_one_file_on_this_disk_are_never_half_scanned(repo):
+    oid = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=repo, input=f"{SECRET}\n", capture_output=True, text=True, check=True).stdout.strip()
+    fine = sh(repo, "git", "rev-parse", "HEAD:a.txt").stdout.strip()
+    for name, blob in (("NAME.txt", oid), ("name.txt", fine)):
+        assert sh(repo, "git", "-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}").returncode == 0
+    assert sh(repo, "scripts/check-public.sh", "--staged").returncode in (1, 2)   # 1 where the disk tells them apart
+
+
 def test_the_target_of_a_staged_symlink_is_content(repo):
     (repo / "link").symlink_to(HOME_PATH)
     sh(repo, "git", "add", "link")
