@@ -47,7 +47,8 @@ def key_text() -> str:
 def post(path: str, body: dict) -> dict:
     req = urllib.request.Request(f"{worker()}{path}", data=json.dumps(body).encode(), method="POST", headers={
         "Authorization": f"Bearer {key_text()}", "Content-Type": "application/json", "User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=30, context=CTX) as r:
+    # the whole body is one TLS write under this limit: 30 s was enough for a picture, a 9 MB film over a 200 KB/s uplink needs a minute
+    with urllib.request.urlopen(req, timeout=30 + len(req.data) / 80_000, context=CTX) as r:
         return json.load(r)
 
 
