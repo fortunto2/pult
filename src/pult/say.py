@@ -146,7 +146,8 @@ def roll_item(key: str, kind: str, data: dict, patterns: list | None = None) -> 
         if items and not bad(sec["h"]):
             secs.append({"h": sec["h"], "items": items, **({"fold": True} if sec.get("fold") else {})})
     quote = "\n".join(ln for ln in (data.get("quote") or "").splitlines() if not bad(ln)) or None
-    title = str(data.get("title") or "").strip()[:300] or t("say.no_title")
+    title = str(data.get("title") or "").strip()
+    title = title[:_fit(title, TITLE_LIMIT)] or t("say.no_title")
     lines = [f"{sec['h']}: " + "; ".join(f"{i.get('b') + ': ' if i.get('b') else ''}{i['t']}" for i in sec["items"]) for sec in secs]
     body = "\n".join([*lines, *([quote] if quote else [])])
     if not re.search(r"\S", str(data.get("title") or "")):

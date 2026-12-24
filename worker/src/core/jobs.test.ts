@@ -8,10 +8,11 @@ import type { Env } from './env.ts';
 import { cardRev, undoRev } from './grammar.ts';
 import { hourly } from './hourly.ts';
 import { grammyTg } from './tg.ts';
-import { beat, enqueue, getEvent, pull, recordLiveSeen, requestStop } from './queue.ts';
+import { beat, enqueue, finish, getEvent, pull, recordLiveSeen, requestStop } from './queue.ts';
 import { callbackData, keyboard, render } from './render.ts';
 import { getItem } from './store.ts';
 import { liveSession } from './sessions.ts';
+import { dropParts } from './streams.ts';
 import { makeDb } from './testkit.ts';
 import { telegramStub } from './tgstub.ts';
 
@@ -269,4 +270,49 @@ test('the details of a card are not written under the content that replaced it',
 test('the stock worker offers no Fix', async () => {
   configureCards({ fix: true });
   try { await import('../index.ts'); assert.equal(cards.fix, false); } finally { configureCards({ fix: true }); }
+});
+
+/** Two jobs of one card, both leased. */
+async function two(e: Env) {
+  await put(e); await custom(e, 'c1');
+  const a = await lease(e);
+  await custom(e, 'c2');
+  await e.DB.prepare("UPDATE events SET status = 'running', lease_id = 'LB', leased_until = ? WHERE id != ?").bind(Date.now() + 90e3, a.id).run();
+  const b = (await e.DB.prepare("SELECT * FROM events WHERE lease_id = 'LB'").first<{ id: number; lease_id: string }>())!;
+  return { a, b };
+}
+
+test('the job that ends last has the last word, also over an earlier verdict the card has not heard', async () => {
+  const e = env(), { a, b } = await two(e);
+  await finish(e.DB, a.id, a.lease_id!, 'done', Date.now(), 'done');   // and its worker dies here
+  assert.equal((await ack(e, b as never, { item_result: 'reopen' })).ok, true);
+  await hourly(e, quiet, 'UTC');
+  assert.deepEqual([(await card(e)).state, (await card(e)).working], ['new', null]);
+});
+
+test('a verdict that another job overtakes between the read and the write is not told', async () => {
+  const e = env(), { a, b } = await two(e), prepare = e.DB.prepare.bind(e.DB), batch = e.DB.batch.bind(e.DB);
+  let telling = false, overtaken = false;
+  e.DB.prepare = (sql: string) => { if (/^UPDATE items SET state = \?, snooze_until/.test(sql)) telling = true; return prepare(sql); };
+  e.DB.batch = (async (list: D1PreparedStatement[]) => {
+    const r = await batch(list);
+    if (telling && !overtaken) { overtaken = true; await ack(e, b as never, { item_result: 'reopen' }); }   // A's word was refused because B runs, and now B ends
+    return r;
+  }) as typeof e.DB.batch;
+  await ack(e, a, { item_result: 'done' });
+  assert.deepEqual([overtaken, (await card(e)).state, (await card(e)).working], [true, 'new', null]);
+});
+
+test('details that lose the race with a feed are refused aloud, so the runner sends them to the chat', async () => {
+  const e = env(); await put(e);
+  const batch = e.DB.batch.bind(e.DB);
+  e.DB.batch = (async (list: D1PreparedStatement[]) => { e.DB.batch = batch; await e.DB.prepare("UPDATE items SET hash = 'other' WHERE id = 'mail:1'").run(); return batch(list); }) as typeof e.DB.batch;
+  assert.match((await api(e, '/items/mail%3A1/detail', { text: 'about 1' })).error, /changed meanwhile/);
+});
+
+test('one broken payload does not stop the other notes', async () => {
+  const e = env();
+  await api(e, '/items', { id: 'bad', kind: 'digest', title: 'T', body: 'a' });
+  await e.DB.prepare("UPDATE items SET payload = '{oops' WHERE id = 'bad'").run();
+  assert.equal(await dropParts(e.DB, OWNER, 'n', 1, Date.now()), 0);
 });

@@ -100,8 +100,9 @@ export async function itemsRoute(req: Request, u: URL, env: Env, tg: Tg, tz: str
       if (rev && rev !== cardRev(item)) return json({ error: 'the card has other content now' }, 409);   // the details of what it showed before
       if (typeof text !== 'string' || !text.trim()) return json({ error: 'text' }, 400);
       const ok = await setDetail(env.DB, item, text.trim(), now, 'job');
-      if (ok) await reconcile(env.DB, tg, owner, now, tz, sleep);
-      return json({ id, changed: ok });
+      if (!ok) return json({ error: 'the card changed meanwhile' }, 409);   // the runner then sends the text to the chat
+      await reconcile(env.DB, tg, owner, now, tz, sleep);
+      return json({ id, changed: true });
     }
   }
   if (req.method === 'GET' && /^\/items\/[^/]+$/.test(u.pathname)) {

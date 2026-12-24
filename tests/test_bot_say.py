@@ -241,3 +241,8 @@ def test_a_failure_in_the_middle_sends_only_what_is_missing(monkeypatch, capsys)
     assert bs.main(["--key", "k"]) == 0
     said = "\n".join([*(b["body"] for b in posted), *(b["text"] for b in plain)])
     assert [said.count(f"line {n} ") for n in range(170)] == [1] * 170
+
+
+def test_a_roll_title_fits_the_worker_in_its_own_units():
+    (r,) = bs.roll_item("k", "digest", {"title": "\U0001f4e6" * 151, "sections": []})
+    assert bs.u16(r["title"]) == 300

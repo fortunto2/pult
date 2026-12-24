@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -1021,3 +1022,39 @@ def test_a_detail_names_the_revision_it_was_written_for(monkeypatch):
     monkeypatch.setattr(sr.subprocess, "run", lambda argv, **kw: seen.append(argv) or subprocess.CompletedProcess(argv, 0))
     sr.put_detail("mail:1", "text", "abc")
     assert seen[0][-3:] == ["mail:1", "--rev", "abc"]
+
+
+def test_a_usage_limit_after_an_early_answer_still_runs_the_job_again(env, monkeypatch):
+    w, run, _ = env
+    monkeypatch.setattr(sr, "ANSWER_GRACE_S", 0.1)
+    kept, real = [], sr.record
+    monkeypatch.setattr(sr, "record", lambda cfg, ev, rec: (real(cfg, ev, rec), kept.append(sr.record_file(cfg, ev))))
+    assert run([init(), result("first"), {"sleep": 1.0}, result("You've hit your session limit · resets 7pm (Europe/Berlin)", error=True)]) == 0
+    assert w.says()[0]["text"] == "first" and w.acks() == [{"status": "requeue"}]
+    assert kept and not kept[0].exists(), "the early answer was on record; the job is not finished"
+
+
+def test_a_worker_error_before_the_start_comes_back_and_a_refusal_does_not(env, monkeypatch):
+    w, _, tmp = env
+    real = sr.call
+
+    def answering(code):
+        def call(cfg, method, path, body=None, raw=False):
+            if path == "/sessions/s1":
+                raise urllib.error.HTTPError(path, code, "x", None, None)
+            return real(cfg, method, path, body, raw)
+        return call
+
+    monkeypatch.setattr(sr, "call", answering(503))
+    assert leased_again(tmp, monkeypatch, [init(), result("hi")], attempts=1) == (2, False) and w.acks() == []
+    monkeypatch.setattr(sr, "call", answering(404))
+    assert leased_again(tmp, monkeypatch, [init(), result("hi")], attempts=1) == (2, False) and w.acks() == [{"status": "failed"}]
+
+
+def test_a_stopped_message_never_reaches_a_plugin(env, monkeypatch):
+    w, run, tmp = env
+    seen = []
+    monkeypatch.setattr(sr.hooks, "first", lambda name, *a, **kw: seen.append(name))
+    monkeypatch.setitem(sr.LEASE, "stop", True)
+    assert run([init(), result("no")]) == 0
+    assert "owner_text" not in seen and w.acks() == [{"status": "stopped"}]

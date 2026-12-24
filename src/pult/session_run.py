@@ -828,7 +828,7 @@ def claude_action(ev: dict, ctx: Ctx) -> ActionResult | None:
         return ActionResult(status="done", say=tr("run.silent_voice" if e.silent else "run.no_transcript"), item_result="reopen" if ev.get("item_id") else None, loud=True)
     if card and refused and not saved and not (ev.get("text") or "").partition(QUOTE_OPEN)[0].strip():   # the instruction was in the file: a job without one could only guess
         return ActionResult(status="done", say="\n".join(refused), item_result="reopen", loud=True)
-    if saved and stop_asked(cfg, ev):   # pressed while a file was fetched or transcribed
+    if stop_asked(cfg, ev) if saved else LEASE["stop"] and not LEASE["lost"]:   # pressed while a file was fetched or transcribed
         prog.clear()
         return stopped(ev)
     if ctx.workflow == "chat" and ev.get("action") in (None, "", "ask") and ev.get("priority") == 0:   # typed by the owner, never a card's or a button's text
@@ -903,6 +903,7 @@ def main_event(cfg: Cfg, ev: dict, registry: Registry | None = None) -> int:
     if res.status == "requeue":   # it will run again: nothing to keep. An ack that fails is made up for by the lease running out
         if res.say:
             say_parts(cfg, sid, res.say, reply_to=ev.get("reply_to"), loud=res.loud)
+        record_file(cfg, ev).unlink(missing_ok=True)   # an early answer may have put it on record as finished: it is not
         ack_event(cfg, ev, "requeue")
         return res.exit_code or 0
     rec = {"status": res.status, "item_result": res.item_result if action.item_result else None, "parts": split(wall(res.say)) if res.say else [], "reply_to": ev.get("reply_to"), "loud": res.loud}
@@ -936,7 +937,8 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001  before the handler started: a crash must not strand the event until its lease runs out
         print(f"session-run crashed: {e!r}", file=sys.stderr)
         # Nothing has run yet. When the network was the reason, or the event was to run again anyway, it comes back with the next lease
-        if ACK["status"] == "requeue" or (isinstance(e, OSError) and not isinstance(e, urllib.error.HTTPError) and int(ev.get("attempts") or MAX_ATTEMPTS) < MAX_ATTEMPTS):
+        down = isinstance(e, OSError) and not (isinstance(e, urllib.error.HTTPError) and e.code < 500)
+        if ACK["status"] == "requeue" or (down and int(ev.get("attempts") or MAX_ATTEMPTS) < MAX_ATTEMPTS):
             return 2
         try:
             ack_event(cfg, ev, "failed", **({"item_result": "reopen"} if ev.get("item_id") else {}))   # the card leaves «working»

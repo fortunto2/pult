@@ -28,7 +28,7 @@ export async function supersede(db: D1Database, userId: number, id: string, now:
 
 /** The note `id` has `parts` parts now: the ones an earlier, longer version left behind are closed. Only items that say they are a part of it (`payload.part_of`): `n.2` may be a note of its own. */
 export async function dropParts(db: D1Database, userId: number, id: string, parts: number, now: number): Promise<number> {
-  const { results } = await db.prepare("SELECT id FROM items WHERE user_id = ? AND state IN ('new','shown') AND kind IN ('inbox','digest') AND json_extract(payload, '$.part_of') = ?").bind(userId, id).all<{ id: string }>();
+  const { results } = await db.prepare("SELECT id FROM items WHERE user_id = ? AND state IN ('new','shown') AND kind IN ('inbox','digest') AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.part_of') END = ?").bind(userId, id).all<{ id: string }>();
   let n = 0;
   for (const r of results) {
     const item = Number(r.id.slice(id.length + 1)) > parts ? await getItem(db, userId, r.id) : null;
