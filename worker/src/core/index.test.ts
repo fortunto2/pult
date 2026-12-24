@@ -141,3 +141,56 @@ test('/open: the number on a button is the number of its card; a shifted button 
   assert.equal(await press('✓ 2'), 'done');
   assert.equal(await state(), 'done');
 });
+
+const LISTED: [string, string[]][] = [['Renew the pass', ['done', 'snooze_tomorrow']], ['Pick a date', ['snooze_tomorrow', 'drop']]];   // the later one is line 1 of /open
+/** /open over cards posted in this order, and presses as Telegram delivers them. `old` is the format of the version before the update: the same data without its mark. */
+async function openList(cards: [string, string[]][]) {
+  const e = env(), now = Date.now(), n = cards.length;
+  for (const [i, [title, actions]] of cards.entries()) {
+    await hit(e, '/items', { method: 'POST', key: 'run-key', body: JSON.stringify({ id: `l${i}`, title, actions }) });
+    await e.DB.prepare('UPDATE items SET first_seen = ?, tg_message_id = ? WHERE id = ?').bind(now + i, 500 + i, `l${i}`).run();   // the stub gives every message the same id, Telegram never does
+  }
+  const u = update(OWNER, '/open');
+  await webhook(e, { ...u, message: { ...u.message, entities: [{ type: 'bot_command', offset: 0, length: 5 }] } });
+  const list = stub.calls.filter(c => c.method === 'sendMessage').at(-1)!.body as { text: string; reply_markup: { inline_keyboard: { text: string; callback_data: string }[][] } };
+  const press = async (data: string, message: object) => {
+    await webhook(e, { update_id: now, callback_query: { id: 'q', from: { id: OWNER, is_bot: false, first_name: 'x' }, chat_instance: 'c', data, message: { message_id: 9000, date: 1, chat: { id: OWNER, type: 'private' }, ...message } } });
+    return stub.calls.filter(c => c.method === 'answerCallbackQuery').at(-1)!.body.text as string;
+  };
+  const state = async (i: number) => (await e.DB.prepare('SELECT state FROM items WHERE id = ?').bind(`l${i}`).first<{ state: string }>())!.state;
+  const old = (data: string) => data.replace(/\.n$/, ''), inOrder = list.reply_markup.inline_keyboard.flat();
+  assert.equal(list.text.split('\n').length, n);
+  for (const b of inOrder) { assert.match(b.callback_data, /\.n$/); assert.ok(b.callback_data.length <= 64); }
+  return { list, buttons: inOrder, press, state, old };
+}
+
+test('a list button whose message Telegram no longer shows: the format before the update is refused, the new one and the card\'s own button work', async () => {
+  const l = await openList(LISTED), [doneBtn, later] = l.buttons;
+  for (const b of [doneBtn, later]) assert.match(await l.press(l.old(b.callback_data), { date: 0 }), /out of date/);
+  assert.equal(await l.state(0), 'shown');
+  assert.equal(await l.press(later.callback_data, { date: 0 }), 'back tomorrow');
+  assert.equal(await l.state(0), 'snoozed');
+
+  const c = await openList(LISTED);
+  assert.match(await c.press(c.old(c.buttons[0].callback_data), { date: 0, message_id: 501 }), /out of date/, 'the message of another card');
+  assert.equal(await c.press(c.old(c.buttons[0].callback_data), { date: 0, message_id: 500 }), 'done', 'an old card, not a list');
+
+  const d = await openList(LISTED);
+  assert.equal(await d.press(d.buttons[0].callback_data, { date: 0 }), 'done');
+});
+
+test('two cards with one title: a shifted button of an older list is refused, the same list drawn now works', async () => {
+  const l = await openList([['Pay the invoice', ['done']], ['Pay the invoice', ['drop']]]), [b] = l.buttons;
+  assert.equal(b.text, '✓ 2');
+  const data = l.old(b.callback_data);
+  assert.match(await l.press(data, { text: l.list.text, reply_markup: { inline_keyboard: [[{ text: '✓ 1', callback_data: data }]] } }), /out of date/);
+  assert.equal(await l.state(0), 'shown');
+  assert.equal(await l.press(b.callback_data, { text: l.list.text, reply_markup: l.list.reply_markup }), 'done');
+});
+
+test('an older list in which every line has its button was never shifted and still works, also with equal titles', async () => {
+  const l = await openList([['Pay the invoice', ['done']], ['Pay the invoice', ['done']]]);
+  const rows = l.list.reply_markup.inline_keyboard.map(r => r.map(b => ({ ...b, callback_data: l.old(b.callback_data) })));
+  assert.equal(await l.press(rows[1][0].callback_data, { text: l.list.text, reply_markup: { inline_keyboard: rows } }), 'done');
+  assert.deepEqual([await l.state(0), await l.state(1)], ['done', 'shown']);
+});

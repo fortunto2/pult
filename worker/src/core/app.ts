@@ -17,7 +17,7 @@ import { replyEvent, type ItemEvent } from './replies.ts';
 import { callbackData, setButtonOptions } from './render.ts';
 import { getSetting, putSetting } from './settings.ts';
 import { isQueuePath, sessionsRoute } from './sessions-api.ts';
-import { getByShort, listItems } from './store.ts';
+import { getByMessage, getByShort, listItems } from './store.ts';
 import { grammyTg } from './tg.ts';
 import { ownerTz } from './tz.ts';
 import { S, setStrings } from './strings.ts';
@@ -76,11 +76,15 @@ export interface App<X> {
   scheduled(e: ScheduledController, env: Env & X, ctx: ExecutionContext): Promise<void>;
 }
 
-/** A button of a /open or /later list whose number stands next to another card in the text: lists sent before the numbers were kept in step are still in chats. */
-export function misnumbered(list: { text?: string; reply_markup?: { inline_keyboard: { text: string; callback_data?: string }[][] } } | undefined, data: string, title: string): boolean {
+/** What a /open or /later button carries after its action: it was drawn by a list whose numbers follow the text. Lists sent before that are still in chats, and their buttons end without it. */
+const NUMBERED = '.n';
+/** A button of such a list whose number stands next to another card in the text. Without the mark it proves nothing once a line has no button: every number after that line was shifted, also when two titles are the same. */
+export function misnumbered(list: { text?: string; reply_markup?: { inline_keyboard: { text: string; callback_data?: string }[][] } } | undefined, data: string, title: string, marked = false): boolean {
   const n = /^(?:✓|💤|Done) (\d+)$/.exec(list?.reply_markup?.inline_keyboard.flat().find(b => b.callback_data === data)?.text ?? '')?.[1];
   const line = n && list?.text?.split('\n').find(l => l.startsWith(`${n}. `)), one = (s: string) => s.replace(/\s+/g, ' ').trim();
   if (!line) return false;
+  const count = (xs: string[], re: RegExp) => xs.filter(x => re.test(x)).length;
+  if (!marked && count(list!.reply_markup!.inline_keyboard.flat().map(b => b.text), /^(?:✓|Done) \d+$/) < count(list!.text!.split('\n'), /^\d+\. /)) return true;
   const said = one(line.slice(n.length + 2)), want = one(title.split('\n')[0]);
   return !(said.startsWith(want) && /^(?: · (?:waiting \d+ d|until .+))?$/.test(said.slice(want.length)));
 }
@@ -166,8 +170,8 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
       const line = (i: (typeof items)[number], n: number) => `${n + 1}. ${i.title}` + (state === 'snoozed' ? ` · until ${new Intl.DateTimeFormat('en-GB', { timeZone: tz, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }).format(i.snooze_until ?? 0)}`
         : Math.floor((now - i.first_seen) / 86400e3) >= 1 ? ` · waiting ${Math.floor((now - i.first_seen) / 86400e3)} d` : '');
       const rows = items.flatMap((i, n) => !i.actions.includes('done') ? [] : [state === 'open'   // numbered as in the text: a card without Done leaves a gap
-        ? [{ text: `✓ ${n + 1}`, callback_data: callbackData(i.short, 'done') }, ...(i.actions.includes('snooze_tomorrow') ? [{ text: `💤 ${n + 1}`, callback_data: callbackData(i.short, 'snooze_tomorrow') }] : [])]
-        : [{ text: `Done ${n + 1}`, callback_data: callbackData(i.short, 'done') }]]);
+        ? [{ text: `✓ ${n + 1}`, callback_data: callbackData(i.short, 'done') + NUMBERED }, ...(i.actions.includes('snooze_tomorrow') ? [{ text: `💤 ${n + 1}`, callback_data: callbackData(i.short, 'snooze_tomorrow') + NUMBERED }] : [])]
+        : [{ text: `Done ${n + 1}`, callback_data: callbackData(i.short, 'done') + NUMBERED }]]);
       await ctx.reply(items.map(line).join('\n'), { reply_markup: { inline_keyboard: rows } });
     };
     b.command('open', list('open'));
@@ -183,9 +187,11 @@ export function createApp<X extends object = object>(opts: AppOptions<X> = {}): 
         catch (e) { console.error(`callback ${ext.prefix} failed`, e); await answer(S.callbackFailed); }
         return;
       }
-      const pressed = await getByShort(env.DB, owner, data.split(':')[1] ?? '');
-      if (pressed && misnumbered(ctx.callbackQuery.message as never, data, pressed.title)) { await ctx.answerCallbackQuery({ text: S.tap_outdated }).catch(() => undefined); return; }
-      await handleCallback(env.DB, tgOf(ctx.api), owner, { fromId: ctx.from.id, data, queryId: ctx.callbackQuery.id, name: ctx.from.first_name },
+      const pressed = await getByShort(env.DB, owner, data.split(':')[1] ?? ''), msg = ctx.callbackQuery.message, marked = data.endsWith(NUMBERED);
+      // Telegram no longer shows us an old message (date 0): only the card's own message proves that the button is not a shifted one of an old list
+      const unseen = msg?.date === 0 && !marked && /:(?:done|snooze_tomorrow)$/.test(data) && (await getByMessage(env.DB, owner, msg.message_id))?.id !== pressed?.id;
+      if (pressed && (unseen || misnumbered(msg as never, data, pressed.title, marked))) { await ctx.answerCallbackQuery({ text: S.tap_outdated }).catch(() => undefined); return; }
+      await handleCallback(env.DB, tgOf(ctx.api), owner, { fromId: ctx.from.id, data: marked ? data.slice(0, -NUMBERED.length) : data, queryId: ctx.callbackQuery.id, name: ctx.from.first_name },
         now, tz, undefined, async e => { await queueItemEvent(env.DB, owner, e, 1, tz, now); }, { sendCap: sendCap(env) });
     });
     // His message is a turn in a session (reply > the target he chose today > the day's main), queued for the runner.
