@@ -243,6 +243,67 @@ def test_failed_resume_starts_fresh_once_and_says_so_in_the_prompt(env):
     assert "--resume" not in argv and "previous context" in argv[1]
 
 
+NOT_FOUND = "No conversation found with session ID: 11111111-2222-4333-8444-555555555555"
+
+
+@pytest.fixture
+def resumed(env, monkeypatch):
+    """Runs an event in a session that has a Claude id: `script` answers the resume, a fresh run would say «fresh answer». Returns the runs that happened."""
+    w, run, tmp = env
+
+    def go(script):
+        monkeypatch.setenv("FAKE_CLAUDE_RESUME_SCRIPT", json.dumps(script))
+        monkeypatch.setenv("FAKE_CLAUDE_RUNS", str(tmp / "runs"))
+        run([init("new-sid"), result("fresh answer", sid="new-sid")], session={"claude_session_id": "old-sid"})
+        return (tmp / "runs").read_text().split()
+
+    return w, go
+
+
+@pytest.mark.parametrize("script", [
+    # as Claude Code 2.1 prints it: a result with no turn in it, and the same line on stderr
+    [{"line": {"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 0, "session_id": "old-sid", "errors": [NOT_FOUND], "startup_failure_reason": "resume_target_not_found"}},
+     {"err": NOT_FOUND}, {"exit": 1}],
+    [{"line": {"type": "result", "is_error": True, "errors": ["reworded"], "startup_failure_reason": "resume_target_not_found"}}, {"exit": 1}],
+    [{"err": NOT_FOUND}, {"exit": 1}],   # older versions: stderr only
+    [{"line": {"type": "result", "is_error": True, "num_turns": 0, "errors": ["Failed to resume session"]}}, {"exit": 1}],   # its file is there and cannot be read
+])
+def test_a_session_that_is_gone_is_answered_from_a_fresh_one(resumed, script):
+    w, go = resumed
+    assert go(script) == ["resume", "fresh"]
+    assert [s["text"] for s in w.says()] == ["fresh answer"] and w.acks() == [{"status": "done"}]
+
+
+@pytest.mark.parametrize("script, said", [
+    ([init(), tool("Edit", file_path="/x/a.md"), result("API Error: 500", error=True)], "API Error: 500"),
+    ([init(), tool("Bash", command="make deploy"), {"exit": 1}], "may already be done"),                 # the final result never came
+    ([init(), tool("Bash", command="x"), result(NOT_FOUND, error=True)], "No conversation found"),       # words of a tool, not of the start
+    ([init(), result("API Error: 529 overloaded", error=True)], "overloaded"),                            # nothing done, but the session is there and keeps its context
+])
+def test_a_resumed_turn_that_failed_is_reported_not_run_again(resumed, script, said):
+    w, go = resumed
+    assert go(script) == ["resume"]
+    assert said in w.says()[-1]["text"] and w.says()[-1]["loud"] is True and w.acks() == [{"status": "failed"}]
+
+
+def test_a_result_still_in_the_pipe_when_claude_exits_is_read_not_lost(resumed, monkeypatch):
+    w, go = resumed
+    monkeypatch.setattr(sr, "describe", lambda ev: time.sleep(0.6))   # a busy Mac: the reader is behind
+    assert go([init(), tool("Edit", file_path="/x/a.md"), result("Saved.")]) == ["resume"]
+    assert [s["text"] for s in w.says()] == ["Saved."] and w.acks() == [{"status": "done"}]
+
+
+def test_a_process_left_holding_the_pipe_does_not_hold_the_answer(env, monkeypatch):
+    w, run, tmp = env
+    monkeypatch.setattr(sr, "DRAIN_S", 0.3)
+    left = tmp / "claude_left.py"
+    left.write_text(f"import json, subprocess\nprint(json.dumps({result('Started it.')['line']!r}), flush=True)\nsubprocess.Popen(['sleep', '8'])\n")
+    monkeypatch.setenv("PULT_CLAUDE", json.dumps([sys.executable, str(left)]))
+    t0 = time.time()
+    assert run([]) == 0
+    assert time.time() - t0 < 6 and w.says()[-1]["text"] == "Started it."
+
+
 def test_stop_arrives_with_the_heartbeat_and_kills_the_process_group(env):
     w, run, _ = env
     w.stop_after = 2

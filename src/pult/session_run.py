@@ -289,6 +289,18 @@ def limited(res: dict, err: str) -> bool:
     return (not res or bool(res.get("is_error"))) and UL.is_limit(f"{res.get('result') or ''}\n{err}")
 
 
+# What Claude Code says when --resume finds nothing to continue: a result with no turn in it (`errors`, `startup_failure_reason`) and the same line on stderr.
+GONE = re.compile(r"No conversation found|Failed to resume session")
+
+
+def session_gone(t: Turn) -> bool:
+    """Did this turn fail because the session it should continue is gone? Only then may the prompt run again: after any word or tool call of the assistant the work may be done already."""
+    res = t.result or {}
+    if t.acted or (t.result and not res.get("is_error")):
+        return False
+    return res.get("startup_failure_reason") == "resume_target_not_found" or bool(GONE.search("\n".join([str(res.get("result") or ""), *map(str, res.get("errors") or []), t.err])))
+
+
 def describe(ev: dict) -> str | None:
     """A stream-json assistant event -> the thing it is doing, in words for the live message."""
     for c in (ev.get("message") or {}).get("content") or []:
@@ -473,9 +485,11 @@ class Turn:
         self.offered: dict | None = None   # the last result handed to on_answer while the process was still running
         self.text = ""   # what the assistant has said so far (stream-json assistant text blocks), for the draft
         self.walled = ("", "")   # (that text, the part of it the wall lets through)
+        self.acted = False   # the assistant has said or done something
         self.p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-        threading.Thread(target=self._read, daemon=True).start()
-        threading.Thread(target=lambda: setattr(self, "err", self.p.stderr.read()), daemon=True).start()
+        self.readers = [threading.Thread(target=self._read, daemon=True), threading.Thread(target=lambda: setattr(self, "err", self.p.stderr.read()), daemon=True)]
+        for r in self.readers:
+            r.start()
 
     def _read(self):
         for line in self.p.stdout:
@@ -484,6 +498,8 @@ class Turn:
             except ValueError:
                 continue
             self.sid_seen = ev.get("session_id") or self.sid_seen
+            if ev.get("type") in ("assistant", "user"):   # `user` carries tool results
+                self.acted = True
             if ev.get("type") == "assistant":
                 if d := describe(ev):
                     self.doing = d
@@ -493,6 +509,13 @@ class Turn:
                 self.result_at = time.time()   # before the result: the main loop reads both
                 self.result = ev
                 self.text, self.doing = "", None   # said; a live line after this shows only what comes next
+
+    def drain(self) -> None:
+        """After the exit: read both pipes to their end. The cap is for a process the turn left behind that still holds one open; stderr matters only when there is no good answer."""
+        out, err = self.readers
+        out.join(DRAIN_S)
+        if not self.result or self.result.get("is_error"):
+            err.join(DRAIN_S)
 
     def stop(self):
         try:
@@ -509,6 +532,7 @@ class Turn:
             pass
 
 
+DRAIN_S = 10
 ANSWER_GRACE_S = 3   # a normal turn exits well inside this, so its answer still takes the one path at the end
 
 
@@ -562,7 +586,7 @@ def run_turn(cfg: Cfg, ev: dict, sess: dict, argv: list[str], cwd: str, timeout_
                 t.stop()
                 return t, "stopped"
     t.p.wait()
-    time.sleep(0.1)   # let the reader thread drain the last lines
+    t.drain()
     return t, "done"
 
 
@@ -637,8 +661,7 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
     # only the owner's chat: a card job answers into its card, an extension's run_claude reads the answer itself
     early = answer_now if store_id and not draft else None
     turn, how = run_turn(cfg, ev, sess, _command(cfg, wf, draft, prompt, resume), cwd, timeout, store_id=store_id, prog=prog, on_answer=early)
-    if how == "done" and resume and (turn.result is None or turn.result.get("is_error")) and not limited(turn.result or {}, turn.err) and time.time() - turn.started < 120:
-        # a resume that fails (the session is gone after Claude Code's 30 days): start fresh, saying so
+    if how == "done" and resume and session_gone(turn):   # Claude Code deletes sessions after 30 days: start fresh, saying so
         turn, how = run_turn(cfg, ev, sess, _command(cfg, wf, draft, f"{tr('run.no_context')}\n\n{prompt}", None), cwd, timeout, store_id=store_id, prog=prog, on_answer=early)
     prog.clear()
     if how == "lost":
@@ -671,7 +694,7 @@ def claude_turn(ctx: Ctx, prompt: str, *, resume: str | None, store_id: bool, pr
     loud = bool(NEEDS_YOU.search(answer)) or not ok
     answer = _clean(answer)
     if not ok:
-        why = tr("run.timeout") if how == "timeout" else (res.get("result") or turn.err or f"rc={turn.p.returncode}")
+        why = tr("run.timeout") if how == "timeout" else (res.get("result") or "; ".join(map(str, res.get("errors") or [])) or turn.err or tr("run.no_result", rc=turn.p.returncode))
         answer = tr("run.failed", why=str(why).strip()[-600:])
         print(f"event {ev['id']}: not ok ({how}) after {int(time.time() - turn.started)} s: {str(why).strip()[-200:]}", file=sys.stderr)   # tg-jobs.log shows it (was an empty «rc=1»)
     answer = prog.clean(answer) if answer else answer

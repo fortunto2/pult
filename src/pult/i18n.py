@@ -32,6 +32,7 @@ DEFAULTS: dict[str, str] = {
     "run.stopped": "Stopped.",
     "run.failed": "Failed: {why}",
     "run.timeout": "timeout",
+    "run.no_result": "Claude stopped without an answer (rc={rc}). Part of the work may already be done, so it was not run again.",
     "run.background_stopped": "The background work from this answer was still running after {min} min, so it was stopped. It is not finished.",
     "run.empty": "(empty answer)",
     "run.lease_lost": "The lease was lost during the turn.",
